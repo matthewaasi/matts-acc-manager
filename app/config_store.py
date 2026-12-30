@@ -6,16 +6,18 @@ We also keep a timestamped backup before every write.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
-import shutil
 import threading
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from .config_compare import COMBINED, canonical, combine, compare, same
 from .config_rules import MAX_DEPTH, ConfigProblems, check_file, problem, too_deep, true_false
+from .safe_files import UNCHANGED, WriteFailed, write_files
 
 # Logical name -> filename in the cfg folder
 CONFIG_FILES: dict[str, str] = {
@@ -96,6 +98,26 @@ def without_old_names(name: str, settings: Any) -> Any:
     return {k: v for k, v in settings.items() if k != "isPrePhaseLocked"}
 
 
+def decode(raw: bytes) -> str:
+    """UTF-16LE with a BOM (what ACC and this app write), UTF-16LE without one,
+    or UTF-8 with or without a BOM (what text editors write). Config text starts
+    with an ASCII character, so UTF-16LE has a zero second byte and UTF-8 never does."""
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace")
+    if len(raw) >= 2 and raw[1] == 0:
+        return raw.decode("utf-16-le", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def parse_config(name: str, raw: bytes) -> Any:
+    """The settings in a file, for comparing. ValueError if it is not valid JSON or holds what an answer
+    cannot, RecursionError if it is nested far deeper than any save allows."""
+    settings = json.loads(decode(raw))
+    canonical(settings)
+    json.dumps(settings, ensure_ascii=False, allow_nan=False).encode()
+    return without_old_names(name, settings)
+
+
 class ConfigUnreadable(ValueError):
     """A live file that is not valid JSON. `line` and `column` count from 1 in `text`."""
 
@@ -144,8 +166,10 @@ class ConfigStore:
         self.cfg_dir = Path(cfg_dir)
         self.backup_dir = self.cfg_dir.parent / "cfg-backups"
         # Held from reading a file until it is written, by everything that writes one: the
-        # routes run in threads. Reentrant, because write_many() and save() call write().
+        # routes run in threads. Reentrant, because save() calls write().
         self.lock = threading.RLock()
+        # Called before files are written, and afterwards with their names. See RunningSettings.look().
+        self.look: Callable[[Iterable[str]], None] = lambda wrote=(): None
 
     # ---------- existence ----------
     def path_for(self, name: str) -> Path:
@@ -165,16 +189,7 @@ class ConfigStore:
         return out
 
     # ---------- read ----------
-    @staticmethod
-    def _decode(raw: bytes) -> str:
-        """UTF-16LE with a BOM (what ACC and this app write), UTF-16LE without one,
-        or UTF-8 with or without a BOM (what text editors write). Config text starts
-        with an ASCII character, so UTF-16LE has a zero second byte and UTF-8 never does."""
-        if raw.startswith(b"\xff\xfe"):
-            return raw[2:].decode("utf-16-le", errors="replace")
-        if len(raw) >= 2 and raw[1] == 0:
-            return raw.decode("utf-16-le", errors="replace")
-        return raw.decode("utf-8-sig", errors="replace")
+    _decode = staticmethod(decode)
 
     def read(self, name: str) -> dict[str, Any]:
         return self.read_with_version(name)[0]
@@ -206,12 +221,9 @@ class ConfigStore:
         except OSError as e:
             raise ValueError(f"{p.name} could not be checked, so nothing was saved: {e.strerror}") from e
         try:
-            settings = json.loads(self._decode(raw))
-            canonical(settings)  # refuses what compare() could not go through
-            json.dumps(settings, ensure_ascii=False, allow_nan=False).encode()  # what an answer cannot hold
+            settings = parse_config(name, raw)
         except (ValueError, RecursionError):
             return Live(UNREADABLE, _bytes_version(raw))
-        settings = without_old_names(name, settings)
         return Live(CHANGED, _settings_version(settings), settings)
 
     def read_all_present(self) -> dict[str, Any]:
@@ -227,36 +239,49 @@ class ConfigStore:
         return result
 
     # ---------- write ----------
-    def _backup(self, name: str) -> Path | None:
+    def _backup(self, name: str) -> Path:
+        """Where the next backup of a file goes. write_files() makes it."""
         p = self.path_for(name)
-        if not p.is_file():
-            return None
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
         dest, n = self.backup_dir / f"{p.stem}.{stamp}{p.suffix}", 1
         while dest.exists():  # a second write within this second, or the clock was set back
             n += 1
             dest = self.backup_dir / f"{p.stem}.{stamp}_{n:02}{p.suffix}"  # "_" sorts after "."
-        shutil.copy2(p, dest)
         return dest
 
+    def _put(self, contents: dict[str, bytes], backup: bool = True) -> dict[str, Path | None]:
+        """Write these files, all or none. Returns the backups. Every write goes through here."""
+        with self.lock:
+            self.look()
+            try:
+                kept = write_files({name: (self.path_for(name), content) for name, content in contents.items()},
+                                   self._backup if backup else None)
+            except WriteFailed as e:  # some files can hold the new content all the same
+                self.look([name for name, state in e.states.items() if state != UNCHANGED])
+                raise
+            self.look(contents)
+            return kept
+
+    def put_back(self, contents: dict[str, bytes]) -> None:
+        """Put old files back as they were, also with settings that a save would refuse. Raises WriteFailed."""
+        self._put(contents)
+
     def write(self, name: str, data: dict[str, Any], backup: bool = True) -> dict[str, Any]:
-        """Check and write one config file as UTF-16LE with BOM. Raises ConfigProblems."""
+        """Check and write one config file as UTF-16LE with BOM. Raises ConfigProblems, or
+        WriteFailed when the disk refuses it."""
+        content = self._content(name, data)
+        kept = self._put({name: content}, backup)[name]
+        return {"written": str(self.path_for(name)), "bytes": len(content), "backup": str(kept) if kept else None}
+
+    def _content(self, name: str, data: dict[str, Any]) -> bytes:
+        """The settings, checked, as they go into the file."""
         if name not in CONFIG_FILES:
             raise KeyError(f"Unknown config section '{name}'")
         data = without_old_names(name, data)
         problems = self.validate(name, data)
         if problems:
             raise ConfigProblems(problems)
-        p = self.path_for(name)
-        data = true_false(name, data)
-        payload = "\ufeff" + json.dumps(data, indent=2, ensure_ascii=False)
-        with self.lock:
-            backup_path = self._backup(name) if backup else None
-            self.cfg_dir.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(payload.encode("utf-16-le"))
-            size = p.stat().st_size
-        return {"written": str(p), "bytes": size, "backup": str(backup_path) if backup_path else None}
+        return ("\ufeff" + json.dumps(true_false(name, data), indent=2, ensure_ascii=False)).encode("utf-16-le")
 
     def save(self, name: str, data: dict[str, Any], version: str, base: Any, changed: list[str],
              choice: str | None = None, seen: str = "") -> dict[str, Any]:
@@ -271,6 +296,10 @@ class ConfigStore:
 
         The answer has the version of the file as written. Its "corrected" is true if that
         differs from `data`, also only as 1 differs from true: the tab then loads it again.
+
+        WriteFailed has the version of the file too if the disk refused the old content as well.
+        With it the tab can save again without being told that somebody else changed the file. Not
+        after a choice: then there were newer settings, and the next save must ask again.
         """
         sent = data
         if too_deep(data, MAX_DEPTH - 1):  # before anything here goes through it level by level
@@ -297,19 +326,23 @@ class ConfigStore:
                 raise ConfigChanged(live, settings)
             if choice == COMBINED:
                 data = combine(live.settings, data, settings)
-            result = self.write(name, data)
+            try:
+                result = self.write(name, data)
+            except WriteFailed as e:
+                if not e.unchanged and not choice:
+                    with contextlib.suppress(ValueError):  # it cannot even be read
+                        e.version = self._live(name).version
+                raise
             written, version = self.read_with_version(name)
         return {**result, "version": version, "corrected": json.dumps(written) != json.dumps(sent)}
 
     def write_many(self, changes: dict[str, dict[str, Any]]) -> None:
-        """Check every section, then write them all. Raises ConfigProblems before
-        writing anything. A disk error during the writes can still stop partway."""
+        """Check every section, then write all of them or none. Raises ConfigProblems, or
+        WriteFailed, whose states say if some could not be taken back."""
         problems = [p for name, data in changes.items() for p in self.validate(name, data)]
         if problems:
             raise ConfigProblems(problems)
-        with self.lock:
-            for name, data in changes.items():
-                self.write(name, data)
+        self._put({name: self._content(name, data) for name, data in changes.items()})
 
     # ---------- validation: the rules are in config_rules.py ----------
     def validate(self, name: str, data: Any) -> list[dict[str, str]]:

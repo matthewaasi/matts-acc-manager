@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   Matt's ACC Manager — GUI logic (v0.3.2)
+   Matt's ACC Manager — GUI logic (v0.3.3)
    ============================================================ */
 
 const $ = (sel) => document.querySelector(sel);
@@ -87,9 +87,9 @@ const FIELDS = {
     { key: "doDriverSwapBroadcast", label: "Broadcast Driver Swaps", type: "toggle", hint: "Announce driver swaps to all drivers" },
     { key: "shortFormationLap", label: "Short Formation Lap", type: "toggle", hint: "Use a shortened formation lap before the race" },
     { key: "formationLapType", label: "Formation Lap Type", type: "number", min: 0, max: 5, hint: "3 = default, with position control; 0 = old limiter lap; 1 = free, private servers only. The handbook does not describe other values" },
-    { key: "allowAutoDQ", label: "Auto Disqualify", type: "toggle", dflt: 1, hint: "1 = rule-breakers are disqualified automatically; 0 = they get a 30s Stop&Go penalty with three laps to use /dq or /clear" },
-    { key: "randomizeTrackWhenEmpty", label: "Randomize Track When Empty", type: "toggle", dflt: 0, hint: "Switch to a random track when the last driver leaves (resets to the first session)" },
-    { key: "ignorePrematureDisconnects", label: "Ignore Premature Disconnects", type: "toggle", dflt: 1, hint: "Keep on — stops drivers losing connections at random (Kunos recommends leaving this on)" },
+    { key: "allowAutoDQ", label: "Auto Disqualify", type: "toggle", hint: "1 = rule-breakers are disqualified automatically; 0 = they get a 30s Stop&Go penalty with three laps to use /dq or /clear" },
+    { key: "randomizeTrackWhenEmpty", label: "Randomize Track When Empty", type: "toggle", hint: "Switch to a random track when the last driver leaves (resets to the first session)" },
+    { key: "ignorePrematureDisconnects", label: "Ignore Premature Disconnects", type: "toggle", hint: "Keep on — stops drivers losing connections at random (Kunos recommends leaving this on)" },
     { key: "latencyStrategy", label: "Latency Strategy", type: "number", hint: "0 = default" },
     { key: "centralEntryListPath", label: "Central Entry List Path", type: "text", hint: "Optional override for cfg/entrylist.json — share one roster across servers" },
   ],
@@ -121,7 +121,8 @@ const FIELDS = {
     { key: "driverStintTimeSec", label: "Driver Stint (s)", type: "number", min: -1, hint: "Maximum time one driver may stint; -1 = unlimited" },
     { key: "mandatoryPitstopCount", label: "Mandatory Pit Stops", type: "number", min: 0, hint: "Pit stops required during the race" },
     { key: "maxTotalDrivingTime", label: "Max Total Driving Time (s)", type: "number", min: -1, hint: "Total driving time cap per car; -1 = unlimited" },
-    { key: "maxDriversCount", label: "Max Drivers per Car", type: "number", min: -1, hint: "Drivers sharing one car (endurance)" },
+    { key: "maxDriversCount", label: "Max Drivers per Car", type: "number", min: -1, hint: "Drivers sharing one car (endurance); -1, or 1 or more",
+      zeroNote: "0 is not accepted. Use -1, or 1 or more." },
     { key: "isRefuellingAllowedInRace", label: "Refuelling Allowed", type: "toggle", hint: "Drivers may refuel during pit stops" },
     { key: "isRefuellingTimeFixed", label: "Refuelling Time Fixed", type: "toggle", hint: "Fixed refuelling time instead of proportional to fuel added" },
     { key: "isMandatoryPitstopRefuellingRequired", label: "Pit Stop Must Refuel", type: "toggle", hint: "Every mandatory pit stop must include refuelling" },
@@ -182,9 +183,9 @@ const FORCE_ENTRY_LIST = { key: "forceEntryList", label: "Force Entry List", typ
 
 /* Every setting of a file that the form has a label for. `fields`: the settings of a row in a list. */
 const fieldsOf = (file) => [...(FIELDS[file] || []), ...({
-  event: [{ key: "sessions", fields: SESSION_FIELDS }],
-  entrylist: [FORCE_ENTRY_LIST, { key: "entries", fields: ENTRY_FIELDS }],
-  bop: [{ key: "entries", fields: BOP_FIELDS }],
+  event: [{ key: "sessions", label: "Sessions", fields: SESSION_FIELDS }],
+  entrylist: [FORCE_ENTRY_LIST, { key: "entries", label: "Cars", fields: ENTRY_FIELDS }],
+  bop: [{ key: "entries", label: "BoP Entries", fields: BOP_FIELDS }],
 }[file] || [])];
 /* The options of a field as [[value, label], …]. */
 const optionsOf = (field) => field.options.map((o) => (Array.isArray(o) ? o : [o, prettyName(o)]));
@@ -204,8 +205,9 @@ const CONFIG_TABS = [
   { id: "account", label: "Account", file: null },
 ];
 
-const loadedData = {}; // file name -> last loaded JSON
+const loadedData = {}; // file name -> last loaded JSON; null: its tab shows a file that cannot be read, for repair
 const unsavedIn = {}; // file name -> function: does its tab hold changes that were not saved?
+const awaited = {}; // file name -> shared by the loads that may still fill its tab. The first good answer does
 let liveTimer = null;
 
 /* ---------- helpers ---------- */
@@ -216,23 +218,58 @@ function toast(msg, kind = "ok") {
   clearTimeout(t._h);
   t._h = setTimeout(() => (t.className = "toast hidden"), 3500);
 }
+/* Hide a success toast that is still there. An error stays. */
+function hideSuccess() {
+  const t = $("#toast");
+  if (t.classList.contains("ok")) t.className = "toast hidden";
+}
 
-/* `withVersion`: answer { body, version }, for a config file. */
+/* The text beside a button. One that ends in ✓ fades after a while; others stay until replaced. */
+function buttonNote(note, text) {
+  clearTimeout(note._h); // an older timer must not remove this text
+  note.classList.remove("fading");
+  note.textContent = text;
+  if (!text.endsWith("✓")) return;
+  note._h = setTimeout(() => {
+    note.classList.add("fading");
+    note._h = setTimeout(() => buttonNote(note, ""), 500); // as long as the transition in styles.css
+  }, 3500);
+}
+
+/* What the app says about an answer that is not its own. */
+const UNREADABLE = "The server's reply could not be read";
+const notKnown = (what) => `${UNREADABLE}, so it is not known whether ${what}.`;
+
+/* `withVersion`: answer { body, version }, for a config file.
+   `opts.confirmed`: needed for every request that changes something. Given the answer, it returns
+   true if that is the app's own. With a good status and any other answer, such as the page of a proxy,
+   the change may have been made or not: api() then throws an error with `unconfirmed` and no status.
+   `opts.stay`: for a request that no click asked for. Without a session it only fails: leaving the
+   page by itself would discard unsaved changes in the other tabs.
+   X-ACC-Manager tells the server that this page sent the request. See _from_another_origin(). */
 async function api(path, opts = {}, withVersion = false) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
-  if (r.status === 401) { window.location.href = "/login"; throw Object.assign(new Error("Not authenticated"), { status: 401 }); }
-  const body = await r.json().catch(() => {
-    // Data that was asked for must not be taken as empty: a form would show it as empty settings.
-    // After a write there is nothing to show, and a good status is taken as done.
-    if (r.ok && (opts.method || "GET") === "GET") throw new Error("The server's reply could not be read");
-    return {};
-  });
+  const headers = { "X-ACC-Manager": "1", ...(opts.headers || { "Content-Type": "application/json" }) };
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) {
+    if (!opts.stay) window.location.href = "/login";
+    throw Object.assign(new Error("Not authenticated"), { status: 401 });
+  }
+  let readable = true;
+  const body = await r.json().catch(() => { readable = false; return {}; });
   if (!r.ok) throw apiError(r.status, body);
+  // Data that was asked for must not be taken as empty: a form would show it as empty settings.
+  const reads = (opts.method || "GET") === "GET";
+  if (reads && !readable) throw new Error(UNREADABLE);
+  if (!reads && !(isRow(body) && opts.confirmed?.(body))) {
+    hideSuccess(); // that of an earlier change would look like the result of this one
+    throw Object.assign(new Error(UNREADABLE), { unconfirmed: true });
+  }
   return withVersion ? { body, version: r.headers?.get("X-Config-Version") } : body;
 }
 
 /* Turn an error answer into an Error. A detail object carries a problem list, an unreadable file,
-   or what was changed in the file since it was loaded. */
+   what was changed in the file since it was loaded, or what a failed write left behind: `disk` with
+   unchanged, existed, advice and, after a failed save or apply, version or sections. */
 function apiError(status, body) {
   const d = body.detail;
   const obj = d && typeof d === "object" && !Array.isArray(d) ? d : null;
@@ -243,8 +280,14 @@ function apiError(status, body) {
   err.count = obj?.count || 0;
   err.unreadable = obj?.unreadable || null;
   err.changed = obj?.changed || null;
+  err.disk = obj?.disk || null;
+  err.outdated = obj?.outdated || null; // the list of changes is no longer true: "changed" or "stopped"
   return err;
 }
+
+/* Start, stop or restart the game server. A refusal by Docker is an answer too: { ok: false, error }. */
+const dockerAction = (action) => api("/api/docker", { method: "POST", body: JSON.stringify({ action }),
+  confirmed: (r) => (r.ok === true ? r.action === action : r.ok === false && typeof r.error === "string") });
 
 /* Label of a config file's tab, e.g. "configuration" -> "Network". */
 function configLabel(file) {
@@ -278,6 +321,59 @@ function showProblems(title, err, footer = "", label = sectionLabel) {
   closeBtn.focus();
 }
 
+/* Modal dialog after a change that the disk refused or that was not confirmed, one paragraph per text.
+   `back` gets the focus afterwards. It is mostly the button that started the change: that was disabled,
+   locked or removed meanwhile, so the browser cannot return the focus by itself. It can be a function
+   that finds the element on closing, for one that may be drawn again while the dialog is open. */
+function showMessage(title, texts, back) {
+  if ($("#message-text")?.textContent === texts[0]) return; // a button pressed twice, with the same result
+  // detail > 1: the second click of a double click on that button.
+  const closeBtn = el("button", { type: "button", class: "primary", onclick: (ev) => { if (!(ev.detail > 1)) dialog.close(); } }, "Close");
+  const dialog = el("dialog", { class: "import-dialog", "aria-labelledby": "message-title", "aria-describedby": "message-text" },
+    el("h2", { id: "message-title" }, title),
+    ...texts.map((text, i) => el("p", i ? {} : { id: "message-text" }, text)),
+    el("div", { class: "dialog-actions" }, closeBtn));
+  dialog.addEventListener("close", () => { dialog.remove(); (typeof back === "function" ? back() : back)?.focus({ preventScroll: true }); });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  closeBtn.focus();
+}
+
+/* Keep the rest of a double click from pressing what is there now, after `first`, its first click,
+   opened or closed a dialog. Not every phone counts taps, so time and place decide too. */
+function ignoreDoubleClick(first) {
+  if (!first?.detail) return; // pressed with a key
+  const types = ["mousedown", "click", "keydown"];
+  const next = (ev) => {
+    const same = ev.timeStamp - first.timeStamp < 500 && Math.hypot(ev.clientX - first.clientX, ev.clientY - first.clientY) < 20;
+    if (ev.detail > 1 || (ev.detail && same)) { ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    for (const type of types) window.removeEventListener(type, next, true);
+  };
+  for (const type of types) window.addEventListener(type, next, true);
+}
+
+/* Ask before something is done, instead of confirm(). `about`: the elements below the heading. `yes`:
+   the button that goes on. `click`: the event that led here. Resolves to true, or to false after
+   Cancel, Escape or the back gesture of a phone. */
+function askFirst(title, about, yes, click) {
+  return new Promise((resolve) => {
+    const answer = (value) => (ev) => { ignoreDoubleClick(ev); resolve(value); dialog.close(); dialog.remove(); };
+    const cancelBtn = el("button", { type: "button", onclick: answer(false) }, "Cancel");
+    const dialog = el("dialog", { class: "import-dialog ask-dialog", "aria-labelledby": "ask-title", "aria-describedby": "ask-about" },
+      el("h2", { id: "ask-title" }, title),
+      el("div", { id: "ask-about" }, ...about),
+      el("div", { class: "dialog-actions" },
+        el("button", { type: "button", class: "primary", onclick: answer(true) }, yes),
+        cancelBtn)); // last, and with the focus, so that pressing Enter by accident changes nothing
+    dialog.addEventListener("close", () => { dialog.remove(); resolve(false); }); // counts only if no button did
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    cancelBtn.focus({ preventScroll: true }); // on a small screen the text must be read first
+    dialog.scrollTop = 0;
+    ignoreDoubleClick(click);
+  });
+}
+
 /* Select one line (from 1) of a textarea and scroll to it. The textarea must be visible. */
 function selectLine(ta, line) {
   const lines = ta.value.split("\n");
@@ -302,6 +398,23 @@ function removedKeys(before, after) {
   if (!before || typeof before !== "object" || !after || typeof after !== "object" || Array.isArray(after)) return [];
   return Object.keys(before).filter((k) => !(k in after));
 }
+
+/* The items in the lists of the config files: the setting that holds the list, the words for one and
+   for several, and how many `data` has. Anything can be in a damaged file, and counts as none. */
+const listLength = (list) => (Array.isArray(list) ? list.length : 0);
+const ITEM_KINDS = {
+  event: [{ key: "sessions", one: "session", many: "sessions", count: (data) => listLength(data.sessions) }],
+  entrylist: [
+    { key: "entries", one: "car entry", many: "car entries", count: (data) => listLength(data.entries) },
+    { key: "entries", one: "driver", many: "drivers",
+      count: (data) => (Array.isArray(data.entries) ? data.entries : []).reduce((sum, e) => sum + listLength(e?.drivers), 0) },
+  ],
+  bop: [{ key: "entries", one: "BoP entry", many: "BoP entries", count: (data) => listLength(data.entries) }],
+};
+const itemKinds = (name) => ITEM_KINDS[name] || [];
+
+/* How many items fewer `after` has than `before`, for each of itemKinds(name). Below 0: more. */
+const fewerItems = (name, before, after) => itemKinds(name).map((kind) => kind.count(before) - kind.count(after));
 
 /* Pretty display name for list values: "mount_panorama" -> "Mount Panorama".
    Values already in human form (e.g. "FreeForAll") pass through unchanged. */
@@ -426,10 +539,11 @@ function showTab(id) {
   // localStorage (covers the post-login redirect, which drops the hash).
   try { localStorage.setItem("acc-tab", id); } catch (e) { /* storage unavailable */ }
   if (location.hash.replace("#", "") !== id) location.hash = id;
+  if (id === "dashboard") resumeWho();
   const tab = CONFIG_TABS.find((t) => t.id === id);
   if (!tab) return;
   // While a tab is saving it stays as it is: renderEditor() updates it afterwards.
-  if (tab.file && !(tab.file in loadedData) && !$("#body-" + id).inert) loadConfig(tab.file, tab.id);
+  if (tab.file && mustLoad(tab.file) && !$("#body-" + id).inert) loadConfig(tab.file, tab.id);
   if (id === "presets") loadPresets();
   if (id === "results") loadResults();
   if (id === "account") loadAccount();
@@ -438,12 +552,21 @@ function showTab(id) {
 /* ============================================================
    Config editors (form + JSON fallback)
    ============================================================ */
-async function loadConfig(name, tabId) {
+/* Does opening the tab read its file? A file for repair is read again until its text is changed: it
+   may have been fixed elsewhere. */
+function mustLoad(name) {
+  return !(name in loadedData) || (loadedData[name] === null && !unsavedIn[name]?.());
+}
+
+async function loadConfig(name, tabId, after) {
   delete unsavedIn[name]; // it reads the controls that are removed here
   $("#body-" + tabId).innerHTML = '<p class="muted">loading…</p>';
-  let read;
-  try { read = await readConfig(name); } catch (e) { showLoadError(name, tabId, e); return; }
-  showConfig(name, tabId, read);
+  const mine = awaited[name] ??= {};
+  let read, error;
+  try { read = await readConfig(name); } catch (e) { error = e; }
+  if (awaited[name] !== mine) return; // another load has filled the tab, or the file has changed since
+  if (error) showLoadError(name, tabId, error);
+  else showConfig(name, tabId, read, after);
 }
 
 /* Read a config file without touching its tab: { data, version, unreadable, problems }. The version
@@ -465,9 +588,9 @@ async function readConfig(name) {
 
 /* Fill a tab with what readConfig() returned. `after`: see renderEditor(). */
 function showConfig(name, tabId, read, after) {
-  // An unreadable file is not cached, so opening the tab again reads the file again.
-  if (read.unreadable) delete loadedData[name];
-  else loadedData[name] = read.data;
+  delete savedNotes[name]; // its text goes with the old tab
+  loadedData[name] = read.unreadable ? null : read.data;
+  delete awaited[name]; // a later answer must not replace what is typed from here on
   delete unsavedIn[name];
   renderEditor(name, tabId, read, after);
 }
@@ -486,7 +609,7 @@ function showLoadError(name, tabId, e) {
 /* `unreadable` ({message, line, column, text, version}) opens repair mode for a file that is not
    valid JSON. `problems` ({problems, count}) lists invalid values in a file that reads.
    At most one of the two is set. `after`, when an answer to the save dialog led here: `inJson` shows
-   Advanced JSON, `state` is the text beside Save, `focus` is "save" or "view". */
+   Advanced JSON, `saved` ({ live, partly }) is for the text beside Save, `focus` is "save" or "view". */
 function renderEditor(name, tabId, { data, version, unreadable, problems }, after = {}) {
   const body = $("#body-" + tabId);
   body.innerHTML = "";
@@ -514,10 +637,15 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
   jsonWrap.appendChild(ta);
 
   const buildForm = () => {
-    formWrap.innerHTML = "";
+    const note = el("p", { class: "muted not-set-note", id: "not-set-" + name }, NOT_SET_NOTE);
+    formWrap.replaceChildren(note);
     if (name === "entrylist") renderEntryListEditor(formWrap, data);
     else if (name === "bop") renderBoPEditor(formWrap, data);
     else renderFormEditor(formWrap, name, data);
+    // Lists in rows have no data-key. The note stays as it is until the form is built again.
+    const notSet = Array.from(formWrap.querySelectorAll("select[data-key]")).filter((sel) => pickedValue(sel) === undefined);
+    for (const sel of notSet) sel.setAttribute("aria-describedby", note.id);
+    if (!notSet.length) note.remove();
   };
   if (unreadable) formWrap.classList.add("hidden"); // no form until the text is fixed and saved
   else buildForm();
@@ -526,13 +654,13 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
   // tell which one the user has changed since. `deleted`: settings removed in the text, each with
   // the value the form fills in for it, as JSON (undefined when the form leaves it out).
   // `carried`: a switch between the views carried changes over that are still not saved.
-  let text, values, carried = false, saved = data;
+  let text, values, carried = false, saved = unreadable ? null : data;
   // What the file held when this tab loaded or last saved it, for the server to compare. null in
   // repair mode. `version` says the same in one word. Without one, the server compares `base` alone.
   let base = unreadable ? null : isRow(data) ? data : {};
   version ||= "unknown";
   // `edits`: settings the user changed before the last switch between the views. `untouched`: what
-  // the form gives when nobody has touched it. It fills in settings that the file does not have and
+  // the form gives when nobody has touched it. It fills in a first session when there is none and
   // turns some text into numbers, and none of that is the user's change.
   let edits = new Set(), untouched = {};
   // The settings that the user has changed, if `now` is what the visible view holds.
@@ -546,9 +674,12 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
     return out;
   };
   const deleted = new Map();
+  // Items removed in the text and not put back there, a number for each of itemKinds(). In doubt it is
+  // too high, never too low: it only decides whether to ask, and the question counts for itself.
+  let itemsGone = [];
   const setAgain = (k, now) => k in now && JSON.stringify(now[k]) !== deleted.get(k);
   const forgetSetAgain = (now) => { for (const k of [...deleted.keys()]) if (setAgain(k, now)) deleted.delete(k); };
-  const formValues = () => JSON.stringify(collectForm(name, data));
+  const formValues = () => JSON.stringify(collectForm(name, data, base));
   const inLine = () => { text = ta.value; values = formValues(); };
   const nothingEdited = () => { edits = new Set(); untouched = JSON.parse(values); };
   const jsonShown = () => !jsonWrap.classList.contains("hidden");
@@ -573,14 +704,33 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
 
   const saveBar = el("div", { class: "save-bar" });
   const saveBtn = el("button", { class: "primary" }, "Save");
-  const state = el("span", { class: "muted" });
-  saveBtn.onclick = async () => {
+  const state = el("span", { class: "muted", role: "status" });
+  const reviewBtn = el("button", { type: "button", class: "hidden", onclick: (ev) => openChanges(ev, null, reviewBtn, tabId) }, "Review and Restart");
+  // Every text beside Save goes through one of these two, so the button never outlives its text.
+  const note = (text) => {
+    delete savedNotes[name];
+    reviewBtn.classList.add("hidden");
+    buttonNote(state, text);
+  };
+  const noteSaved = (live, partly) => {
+    const said = savedText(name, live?.settings, partly);
+    note(said.text);
+    reviewBtn.classList.toggle("hidden", !said.review);
+    if (said.stays) savedNotes[name] = { ...said, clear: () => note("") };
+    if (!live) return;
+    takeWho(live); // the block and the dots,
+    if (who.waiting) askWho(true); // and an answer from before the save must not undo them
+  };
+  // The question about what a save removes, with what was to be saved, that the user said yes to: `asked`
+  // for the save under way, `agreed` after one that was not confirmed. The same save asks it only once.
+  let asked = null, agreed = null;
+  saveBtn.onclick = async (ev) => {
     const inJson = jsonShown();
-    if (!inJson && !numbersReadable("Not saved")) { state.textContent = "⚠ not saved"; return; }
-    const out = inJson ? readText() : collectForm(name, data);
+    if (!inJson && !numbersReadable("Not saved")) { note("⚠ Not Saved"); return; }
+    const out = inJson ? readText() : collectForm(name, data, base);
     if (out === undefined) return;
     // Advanced JSON replaces the whole file, so say what would disappear. A form save does so
-    // only for settings removed in the text: one emptied in the form was meant to go.
+    // only for what was removed in the text: what was emptied or removed in the form was meant to go.
     const before = unreadable ? {} : loadedData[name] || saved;
     let gone = removedKeys(before, out);
     if (!inJson) gone = gone.filter((k) => deleted.has(k));
@@ -588,14 +738,29 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
     const plain = (v) => JSON.stringify(typeof v === "boolean" ? Number(v) : v);
     const reset = !isRow(out) ? [] : [...deleted.keys()].filter((k) =>
       k in before && k in out && !setAgain(k, out) && plain(out[k]) !== plain(before[k]));
-    if (gone.length || reset.length) {
-      const count = (keys) => `${keys.length} setting${keys.length === 1 ? "" : "s"}`;
-      const names = (keys) => keys.slice(0, 10).join(", ") + (keys.length > 10 ? ` and ${keys.length - 10} more` : "");
-      const parts = [];
-      if (gone.length) parts.push(`Saving removes ${count(gone)} from this file: ${names(gone)}.`);
-      if (reset.length) parts.push(`Saving resets ${count(reset)} that you deleted in Advanced JSON: ${names(reset)}.`);
-      if (!confirm(`${parts.join(" ")} Save anyway?`)) return;
+    // Text that is no object has no items to compare. The server refuses it.
+    const fewer = isRow(out) ? fewerItems(name, before, out) : [];
+    const byText = inJson || fewer.some((n, i) => n > 0 && itemsGone[i]);
+    const items = itemKinds(name).flatMap(({ key, one, many }, i) => (
+      byText && fewer[i] > 0 && !gone.includes(key) && !reset.includes(key) ? [`${fewer[i]} ${fewer[i] === 1 ? one : many}`] : []));
+    asked = null;
+    if (gone.length || reset.length || items.length) {
+      const settings = (keys) => (keys.length ? [`${keys.length} setting${keys.length === 1 ? "" : "s"}: ${keys.slice(0, 10).join(", ")}`
+        + (keys.length > 10 ? ` and ${keys.length - 10} more` : "")] : []);
+      const removes = [...settings(gone), ...items];
+      const resets = settings(reset);
+      asked = JSON.stringify([removes, resets, out]);
+      if (asked !== agreed) {
+        const part = (text, lines) => (lines.length ? [el("p", { class: "dialog-warning" }, `⚠ ${text}`),
+          el("ul", { class: "problem-list" }, ...lines.map((line) => el("li", {}, line)))] : []);
+        const unlock = lock(); // the browser's Back button could otherwise load the tab again meanwhile
+        const yes = await askFirst(`Save ${configLabel(name)}?`, [...part("Saving removes from this file:", removes),
+          ...part("Saving resets what you deleted in Advanced JSON:", resets)], "Save", ev).finally(unlock);
+        saveBtn.focus({ preventScroll: true });
+        if (!yes) return;
+      }
     }
+    agreed = null;
     // The user's changes. Without a file to compare with, in repair mode, there are none to name.
     const changed = base && isRow(out) ? [...editsIn(out, inJson)].filter((k) => !sameSetting(out[k], base[k])) : [];
     await send(out, inJson, changed);
@@ -611,18 +776,18 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
     };
   };
   const put = (out, changed, answer) => api(`/api/config/${name}/save`, { method: "PUT",
-    body: JSON.stringify({ data: out, version, base, changed, ...answer }) });
+    body: JSON.stringify({ data: out, version, base, changed, ...answer }), confirmed: (r) => typeof r.version === "string" });
 
   /* Send a save. If it would undo a newer change, nothing is written and the user is asked. */
   const send = async (out, inJson, changed) => {
-    state.textContent = "saving…";
+    note("Saving…");
     const unlock = lock();
     let reply;
     try { reply = await put(out, changed).finally(unlock); } catch (e) {
       if (!e.changed) { saveFailed(e, inJson); return; }
-      state.textContent = "⚠ not saved";
+      note("⚠ Not Saved");
       // A preset applied meanwhile took this tab out of the cache. It stays as it is while the user decides.
-      if (!unreadable) loadedData[name] ??= saved;
+      loadedData[name] ??= saved;
       askAboutNewer(question(out, inJson, changed, e.changed));
       return;
     }
@@ -631,17 +796,19 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
 
   /* The tab after the file was replaced by `out`. */
   const savedAs = (out, inJson, reply) => {
-    const outdated = !(name in loadedData); // unreadable file, or a preset was applied meanwhile
+    const outdated = unreadable || !(name in loadedData); // not there: a preset was applied meanwhile
+    delete awaited[name]; // a load from before this save has the old settings
     loadedData[name] = out;
-    state.textContent = "saved ✓";
+    noteSaved(reply.live);
     toast(name + " saved", "ok");
     // Also load it again when the server wrote something else than was sent.
     if (outdated || problems || reply.corrected) { loadConfig(name, tabId); return; } // drop the warning, show the normal form
     // Bring the other view up to date, so that saving it does not undo this save.
     data = saved = base = out;
-    version = reply.version || "unknown"; // the reply to a save that worked can be unreadable
+    version = reply.version;
     carried = false;
     deleted.clear();
+    itemsGone = [];
     if (inJson) buildForm();
     else ta.value = JSON.stringify(out, null, 2);
     inLine();
@@ -649,12 +816,29 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
   };
 
   const saveFailed = (e, inJson) => {
-    if (e.problems) {
-      state.textContent = "⚠ not saved";
-      showProblems("Not saved", e,
-        inJson ? "Your text is still in the editor." : "Your changes are still in the form.", configLabel);
+    const kept = inJson ? "Your text is still in the editor." : "Your changes are still in the form.";
+    if (e.unconfirmed) {
+      // Saved or not. Nothing here changes, so the next save sends the same `version`, `base` and
+      // changes again. The server compares them with the file and asks only about changes of others.
+      loadedData[name] ??= saved; // a preset applied meanwhile took it out: keep the edits
+      agreed = asked;
+      note("⚠ Save Not Confirmed");
+      showMessage("Save not confirmed", [notKnown(`${name}.json was saved`),
+        `${kept} Select Save again to be sure. If ${inJson ? "it was" : "they were"} already saved, this does no harm.`,
+        "If this message comes back, check the connection to the server, for example a proxy."], saveBtn);
+    } else if (e.disk) {
+      note("⚠ Not Saved");
+      if (e.disk.version) version = e.disk.version; // the file as this save left it: nobody else changed it
+      showMessage(...(e.disk.unchanged
+        ? ["Not saved", [`${e.message} Nothing was saved${e.disk.existed ? ", and the old file is unchanged" : ""}.`,
+          `${kept} ${e.disk.advice}, then save again.`]]
+        : ["Save failed", [`${e.message} The old file could not be put back and may be damaged.`,
+          `${kept} Keep this tab open. ${e.disk.advice}, then save again. A copy of the old file is in cfg-backups.`]]), saveBtn);
+    } else if (e.problems) {
+      note("⚠ Not Saved");
+      showProblems("Not saved", e, kept, configLabel);
     } else {
-      state.textContent = "⚠ " + e.message;
+      note("⚠ " + e.message);
       toast("Save failed: " + e.message, "err");
     }
   };
@@ -673,15 +857,15 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
         return () => savedAs(out, inJson, reply);
       },
       async saveUnconflicted() {
-        await answered("unconflicted");
+        const { live } = await answered("unconflicted");
         // The changes are in the file from here on, so a failure below must not look like a failed save.
         let read, error;
         try { read = await readConfig(name); } catch (e) { error = e; }
         return () => {
           if (partly) toast("Some of your changes were not saved", "err");
           else toast("Your changes were added to the newer settings", "ok");
-          if (error) { showLoadError(name, tabId, error); return; }
-          showConfig(name, tabId, read, { inJson, state: partly ? "⚠ partly saved" : "saved ✓", focus: "save" });
+          if (error) { showLoadError(name, tabId, error); askWho(true); return; }
+          showConfig(name, tabId, read, { inJson, saved: { live, partly }, focus: "save" });
         };
       },
       async load() {
@@ -693,7 +877,7 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
       },
     };
   };
-  saveBar.append(saveBtn, state);
+  saveBar.append(saveBtn, state, reviewBtn);
 
   const show = (json) => {
     jsonWrap.classList.toggle("hidden", !json);
@@ -702,11 +886,11 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
     formBtn.classList.toggle("primary", !json);
   };
   // Switching carries unsaved changes over. A view that was not changed leaves the other as it
-  // is: collectForm() adds defaults the user did not type.
+  // is: collectForm() can add or correct values that the user did not type.
   jsonBtn.onclick = () => {
     if (jsonShown() || !numbersReadable("Cannot switch to Advanced JSON")) return;
     if (formValues() !== values) {
-      const now = collectForm(name, data);
+      const now = collectForm(name, data, base);
       edits = editsIn(now, false);
       forgetSetAgain(now);
       ta.value = JSON.stringify(now, null, 2);
@@ -722,7 +906,13 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
       if (next === undefined) return;
       if (!isRow(next)) { toast("The text must be a JSON object, with { and } around the settings.", "err"); return; }
       edits = editsIn(next, true);
-      const removed = removedKeys(JSON.parse(text), next);
+      const before = JSON.parse(text);
+      const removed = removedKeys(before, next);
+      const fewer = fewerItems(name, before, next);
+      itemsGone = itemKinds(name).map(({ key }, i) => (sameSetting(next[key], base[key]) ? 0
+        : Math.max(0, (itemsGone[i] || 0) + fewer[i])));
+      // The form puts its first session in place of an emptied list, as it does for a deleted one.
+      if (name === "event" && "sessions" in next && !listLength(next.sessions) && itemsGone[0]) removed.push("sessions");
       forgetSetAgain(next);
       data = next;
       buildForm();
@@ -735,12 +925,18 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
   };
 
   body.append(mode, formWrap, jsonWrap, saveBar);
+  // After an edit, "Saved" is no longer true. The other texts report something still to be done.
+  const editedSinceSave = () => { if (state.textContent === "Saved ✓" || savedNotes[name]) note(""); };
+  formWrap.addEventListener("input", editedSinceSave);
+  jsonWrap.addEventListener("input", editedSinceSave);
 
   if (unreadable) {
     formBtn.disabled = true;
     formBtn.title = "Fix the JSON first";
     show(true);
     if (unreadable.text != null) selectLine(ta, unreadable.line); // after the editor is shown and in the page
+    text = ta.value; // not unreadable.text: the editor changes line ends
+    unsavedIn[name] = () => ta.value !== text;
   } else {
     inLine(); // collectForm() finds the controls only once they are in the page
     nothingEdited();
@@ -749,7 +945,7 @@ function renderEditor(name, tabId, { data, version, unreadable, problems }, afte
       : formValues() !== values || unreadableNumbers(name, formWrap).length > 0);
     if (after.inJson) show(true);
   }
-  if (after.state) state.textContent = after.state;
+  if (after.saved) noteSaved(after.saved.live, after.saved.partly);
   if (after.focus === "save") saveBtn.focus({ preventScroll: true });
   if (after.focus === "view") (jsonShown() ? jsonBtn : formBtn).focus({ preventScroll: true });
 }
@@ -825,7 +1021,7 @@ function newerTexts({ name, changed, found, repair }) {
     ? "Save Unconflicted Changes adds your changes to the newer settings. Check that they fit together."
       + (has("conflict") ? " Conflicts keep the newer value, and yours is discarded." : "")
     : has("conflict") ? "All your changes conflict with newer ones." : null;
-  return { title: `Not saved: ${configLabel(name)} ${state === "deleted" ? "was deleted" : "has changed"}`, intro, offered, unconflicted, load, all };
+  return { title: `Not saved: ${configLabel(name)} ${state === "deleted" ? "file was deleted" : "changed elsewhere"}`, intro, offered, unconflicted, load, all };
 }
 
 /* Ask what to do with a save that would undo newer changes. Nothing is written before the answer, and
@@ -885,12 +1081,33 @@ function unsavedTabs() {
   return CONFIG_TABS.filter((t) => t.file in loadedData && unsavedIn[t.file]?.()).map((t) => t.label);
 }
 
+const NOT_SET_NOTE = "“(not set)” means that this file does not have the setting, so the game server decides what it uses. "
+  + "Saving leaves it out until you choose a value.";
+
+/* An on/off setting outside rows: a tick box, or a list with "(not set)" when the setting is missing,
+   because an empty tick box would say that it is off. Read either with toggleValue(). */
+function toggleField(f, value) {
+  const missing = value == null;
+  const input = missing ? pickList([[1, "On"], [0, "Off"]], undefined, { "data-key": f.key, "aria-label": f.label })
+    : el("input", { type: "checkbox", "data-key": f.key });
+  if (!missing) input.checked = value === 1 || value === true;
+  rememberStored(input, value);
+  const label = el("label", {}, f.label, f.hint ? tipIcon(f.hint) : null);
+  return missing ? el("div", { class: "field" }, label, input) : el("div", { class: "toggle-row" }, input, label);
+}
+
+/* On or off as the file needs it; undefined leaves the setting out. The game server needs true and
+   false in eventRules.json, and reads 1 as off. The other files use 1 and 0. */
+function toggleValue(name, input) {
+  const on = input.localName === "select" ? pickedValue(input) : Number(input.checked);
+  return name === "eventRules" && on !== undefined ? Boolean(on) : on;
+}
+
 function renderFormEditor(wrap, name, data) {
   const grid = el("div", { class: "form-grid" });
   for (const f of FIELDS[name] || []) {
-    // dflt = value used when the key is missing from the stored config,
-    // so toggles render at their ACC handbook default instead of 0/off.
-    const val = data[f.key] !== undefined ? data[f.key] : f.dflt;
+    if (f.type === "toggle") { grid.appendChild(toggleField(f, data[f.key])); continue; }
+    const val = data[f.key];
     const field = el("div", { class: "field" + (f.type === "text" && f.key.endsWith("Path") ? " wide" : "") });
     const flabel = el("label", {});
     flabel.appendChild(document.createTextNode(f.label));
@@ -899,17 +1116,6 @@ function renderFormEditor(wrap, name, data) {
     let input;
     if (f.type === "select") {
       input = pickList(optionsOf(f), val, { "data-key": f.key });
-    } else if (f.type === "toggle") {
-      const row = el("div", { class: "toggle-row" });
-      const cb = el("input", { type: "checkbox", "data-key": f.key });
-      cb.checked = val === 1 || val === true;
-      rememberStored(cb, data[f.key]);
-      const tlabel = el("label", {});
-      tlabel.appendChild(document.createTextNode(f.label));
-      if (f.hint) tlabel.appendChild(tipIcon(f.hint));
-      row.append(cb, tlabel);
-      grid.appendChild(row);
-      continue;
     } else {
       input = el("input", { type: f.type === "number" ? "number" : "text", "data-key": f.key });
       if (f.min != null) input.min = f.min;
@@ -919,6 +1125,18 @@ function renderFormEditor(wrap, name, data) {
     }
     rememberStored(input, data[f.key]);
     field.appendChild(input);
+    if (f.zeroNote) { // min cannot say "not 0"
+      const note = el("span", { class: "preset-hint warn", id: "zero-" + f.key, role: "status" });
+      const check = () => {
+        const zero = input.value !== "" && Number(input.value) === 0;
+        note.textContent = zero ? f.zeroNote : "";
+        // Only while there is text: the field is otherwise not described by anything.
+        if (zero) input.setAttribute("aria-describedby", note.id); else input.removeAttribute("aria-describedby");
+      };
+      input.addEventListener("input", check);
+      check();
+      field.appendChild(note);
+    }
     grid.appendChild(field);
   }
   wrap.appendChild(grid);
@@ -1055,15 +1273,10 @@ function collectSessions() {
 const emptyNote = () => el("p", { class: "muted empty-note" }, "No entries yet");
 
 function renderEntryListEditor(wrap, data) {
-  const forceRow = el("div", { class: "toggle-row", style: "max-width:460px;margin-bottom:14px" });
-  const cb = el("input", { type: "checkbox", id: "forceEntryList" });
-  cb.checked = data.forceEntryList === 1 || data.forceEntryList === true;
-  rememberStored(cb, data.forceEntryList);
-  const forceLabel = el("label", {});
-  forceLabel.appendChild(document.createTextNode(FORCE_ENTRY_LIST.label));
-  forceLabel.appendChild(tipIcon(FORCE_ENTRY_LIST.hint));
-  forceRow.append(cb, forceLabel);
-  wrap.appendChild(forceRow);
+  const forceField = toggleField(FORCE_ENTRY_LIST, data.forceEntryList);
+  forceField.setAttribute("style", "max-width:460px;margin-bottom:14px");
+  forceField.querySelector("[data-key]").id = "forceEntryList";
+  wrap.appendChild(forceField);
 
   wrap.appendChild(el("div", { id: "entrylist-entries" }));
   const entriesContainer = wrap.querySelector("#entrylist-entries");
@@ -1252,13 +1465,27 @@ function addBoPRow(tbody, saved) {
 }
 
 /* ---------- collect form values into the data object ---------- */
-function collectForm(name, data) {
+/* `data` is what the form was built from, `base` what the file held when the tab last loaded or saved
+   it. They differ after a switch from Advanced JSON. A missing setting stays missing until the user
+   gives it a value. */
+function collectForm(name, data, base) {
   const out = { ...data }; // keep unknown keys
   const body = $("#body-" + tabIdForFile(name));
+  // An empty field or list is saved if it empties what the file has, or if Advanced JSON has it empty.
+  // Otherwise the setting is still missing.
+  const savesEmpty = (key, empty) => data[key] != null && (base?.[key] != null || sameJson(data[key], empty));
+  const setRows = (rows) => { if (rows.length || savesEmpty("entries", [])) out.entries = rows; else delete out.entries; };
+  for (const f of fieldsOf(name)) {
+    const node = f.fields ? null : body.querySelector(`[data-key="${f.key}"]`);
+    if (!node || keepsStored(node)) continue;
+    if (f.type === "toggle") out[f.key] = toggleValue(name, node);
+    else if (f.type === "number") out[f.key] = node.value === "" ? null : Number(node.value);
+    else if (f.type === "select") out[f.key] = pickedValue(node);
+    else out[f.key] = node.value !== "" || savesEmpty(f.key, "") ? node.value : null;
+    if (out[f.key] == null) delete out[f.key];
+  }
   if (name === "entrylist") {
-    const force = $("#forceEntryList");
-    if (!keepsStored(force)) out.forceEntryList = force.checked ? 1 : 0;
-    out.entries = Array.from($("#entrylist-entries").children).map((card) => {
+    setRows(Array.from($("#entrylist-entries").children).map((card) => {
       const drivers = Array.from(card.querySelectorAll("table tbody tr")).filter((tr) => !isBlankRow(tr)).map((tr) => collectRow(tr));
       // A card whose saved entry had no drivers keeps that as it was until one is added.
       const hadDrivers = Array.isArray(card._saved?.drivers) && card._saved.drivers.length > 0;
@@ -1271,22 +1498,12 @@ function collectForm(name, data) {
         return entry;
       }
       return { ...(isRow(entry) ? entry : {}), drivers };
-    });
+    }));
     return out;
   }
   if (name === "bop") {
-    out.entries = $$("#bop-table tbody tr").map((tr) => collectRow(tr));
+    setRows($$("#bop-table tbody tr").map((tr) => collectRow(tr)));
     return out;
-  }
-  for (const f of FIELDS[name] || []) {
-    const node = body.querySelector(`[data-key="${f.key}"]`);
-    if (!node || keepsStored(node)) continue;
-    // The game server needs true and false in eventRules.json, and reads 1 as off. The other files use 1 and 0.
-    if (f.type === "toggle") out[f.key] = name === "eventRules" ? node.checked : Number(node.checked);
-    else if (f.type === "number") out[f.key] = node.value === "" ? null : Number(node.value);
-    else if (f.type === "select") out[f.key] = pickedValue(node);
-    else out[f.key] = node.value;
-    if (out[f.key] == null) delete out[f.key];
   }
   if (name === "event") out.sessions = collectSessions();
   // clean nulls
@@ -1304,7 +1521,7 @@ function tabIdForFile(file) {
    ============================================================ */
 async function loadDashboard() {
   try {
-    const live = await api("/api/live");
+    const live = await api("/api/live", { stay: true });
     const cards = $("#live-cards");
     cards.innerHTML = "";
     const ev = live.current?.event || {};
@@ -1313,7 +1530,7 @@ async function loadDashboard() {
     cards.append(
       liveCard("Track", ev.track ? prettyName(ev.track) : "—", `${ev.ambientTemp != null ? ev.ambientTemp + "°C" : ""} ${ev.rain > 0 ? "· rain" : ""}`),
       liveCard("Server", st.serverName || "—", st.carGroup || ""),
-      liveCard("Clients Online", live.clients_online != null ? String(live.clients_online) : "—", "from server log"),
+      whoCard,
       liveCard("Results Collected", String(live.results_count ?? 0), live.results_count ? "view in Results tab" : "enable Dump Leaderboards"),
     );
     const log = $("#log-output");
@@ -1321,11 +1538,10 @@ async function loadDashboard() {
     log.scrollTop = log.scrollHeight;
 
     renderActivity(live.events || [], live.health || {});
-    renderClients(live);
 
     // recent results shortcuts
     try {
-      const { results } = await api("/api/live/results");
+      const { results } = await api("/api/live/results", { stay: true });
       const box = $("#recent-results");
       if (results.length) {
         box.innerHTML = "";
@@ -1339,9 +1555,10 @@ async function loadDashboard() {
       }
     } catch { /* results list is optional on the dashboard */ }
   } catch (e) {
-    $("#live-cards").innerHTML = `<div class="card">⚠ ${e.message}</div>`;
+    // Signed out: the panel says so, and the rest stays as it was.
+    if (e.status !== 401) $("#live-cards").replaceChildren(el("div", { class: "card" }, "⚠ " + e.message), whoCard);
   }
-  loadDockerStatus();
+  askWho();
   loadManagerLog();
 }
 
@@ -1350,7 +1567,7 @@ async function loadManagerLog() {
   const box = $("#manager-log");
   if (!box) return;
   try {
-    const { lines } = await api("/api/activity?lines=15");
+    const { lines } = await api("/api/activity?lines=15", { stay: true });
     if (!lines.length) {
       box.textContent = "no manager activity yet — config saves, preset changes and restarts show up here";
       box.className = "muted";
@@ -1369,6 +1586,7 @@ async function loadManagerLog() {
       box.appendChild(row);
     }
   } catch (e) {
+    if (e.status === 401) return;
     box.textContent = "⚠ " + e.message;
     box.className = "muted";
   }
@@ -1381,57 +1599,203 @@ function liveCard(label, value, sub) {
     el("div", { class: "sub" }, sub || ""));
 }
 
-/* Connected drivers — the server writes who is connected into its live
-   entry list snapshot (cfg/current/entrylist.txt); the online count comes
-   from the server log. One row per driver, grouped by car slot. */
-function renderClients(live) {
+/* ---------- what is true now: who is online, the server status and the settings that are not live ----------
+   One clock asks for all of it, on every tab. On the Dashboard, and while the list of changes is open,
+   everything comes from one answer of /api/live/drivers. Other tabs need no names, so they ask
+   /api/live/status, which costs the server nothing. Status, settings and dots are always drawn from
+   the same answer (who.side), so they cannot contradict each other.
+   The names come from the output of the game container. The entry list has no part in it: it says
+   who has a reserved place, not who is there. */
+const WHO_EVERY = 5000;     // ms between requests while the page is on screen
+const WHO_GOOD_FOR = 15000; // an answer older than this is not shown
+const WHO_GIVE_UP = 12000;  // then the next request does not wait for this one
+const who = {
+  good: null, goodAt: 0,  // the last answer that says who is online, or that the server is off or needs the setting
+  bad: null,              // a later answer that does not, or that there was none
+  side: null, sideAt: 0,  // the last answer that knows the container: { docker, settings }
+  sideBad: null,          // a later answer that does not, or that there was none
+  signedOut: false,
+  since: Date.now(),      // when the page or the Dashboard came on screen
+  asked: 0, waiting: null,
+  stepsOpen: false,
+  drawn: {}, button: null,
+};
+const whoCard = liveCard("Clients Online", "…", "Checking");
+/* Not Date.now() - t alone: a clock that is set back must not keep an old answer alive. */
+const within = (t, ms) => Math.abs(Date.now() - t) < ms;
+const dashboardShown = () => !document.hidden && $("#tab-dashboard").classList.contains("active");
+const needsDrivers = () => dashboardShown() || Boolean($(".live-dialog"));
+
+const WHO_TEXTS = {
+  checking: ["Checking who is online…", "…", "Checking"],
+  "signed-out": ["You are signed out. Sign in again and this page carries on, with your unsaved changes.", "—", "Unknown"],
+  "no-answer": ["ACC Manager does not answer, so this page cannot tell who is online. Trying again…", "—", "Unknown"],
+  unreachable: ["The app cannot tell who is online, because it cannot reach the game container. The reason is under Game container above.", "—", "Unknown"],
+  stopped: ["The server is not running.", "0", "Server Not Running"],
+  "no-tty": ["The app cannot show who is online yet. The game server reports joins and leaves minutes late until its container gets one extra setting.", "—", "Setup Needed, See Connected Drivers"],
+  unreadable: ["The app cannot tell who is online, because it cannot read the game container's output. The reason is in the container log of ACC Manager.", "—", "Unknown"],
+};
+
+/* What is true now. The first rule that applies counts. */
+function whoNow() {
+  // While nobody can see the page, it holds no list and no number, so none can flash up on return.
+  if (document.hidden && who.good && who.good.state !== "no-tty") return { state: "checking" };
+  if (who.signedOut) return { state: "signed-out" };
+  if (who.good && within(who.goodAt, WHO_GOOD_FOR)) return who.good;
+  if (who.bad) return who.bad;
+  return { state: within(who.since, WHO_GOOD_FOR) ? "checking" : "no-answer" };
+}
+
+/* The status and the settings that are true now, by the same rule. */
+function sideNow() {
+  if (who.signedOut) return { state: "signed-out" };
+  if (who.side && within(who.sideAt, WHO_GOOD_FOR)) return who.side;
+  if (who.sideBad) return who.sideBad;
+  return { state: within(who.since, WHO_GOOD_FOR) ? "checking" : "no-answer" };
+}
+
+/* `fresh`: something was just changed here, so an answer on its way is out of date. */
+async function askWho(fresh = false) {
+  if (!fresh && who.waiting && within(who.asked, WHO_GIVE_UP)) return;
+  const mine = who.waiting = {};
+  who.asked = Date.now();
+  const drivers = needsDrivers();
+  let answer;
+  try {
+    answer = await api(drivers ? "/api/live/drivers" : "/api/live/status", { stay: true });
+    if (drivers ? answer?.state !== "online" && !WHO_TEXTS[answer?.state] : !isRow(answer?.docker)) throw new Error(UNREADABLE);
+  } catch (e) {
+    answer = { state: e.status === 401 ? "signed-out" : "no-answer", error: e.message };
+  }
+  if (who.waiting !== mine) return; // a newer request has taken over
+  who.waiting = null;
+  if (!within(who.asked, WHO_GIVE_UP)) return askWho(); // the computer slept: the answer can be hours old
+  takeWho(answer);
+}
+
+/* An answer of /api/live/drivers, /api/live/status or /api/running, or what stands for a missing one. */
+function takeWho(answer) {
+  who.signedOut = answer.state === "signed-out";
+  if (who.signedOut) Object.assign(who, { side: null, sideBad: null });
+  else if (answer.docker?.ok) Object.assign(who, { side: answer, sideAt: Date.now() - (answer.age || 0) * 1000, sideBad: null });
+  else who.sideBad = answer.docker?.error || answer.error ? answer : { state: "checking" };
+  if (!answer.state) { drawWho(); return; } // it says nothing about drivers
+  if (["online", "stopped", "no-tty"].includes(answer.state)) {
+    Object.assign(who, { good: answer, goodAt: Date.now(), bad: null });
+    if (answer.state === "online") who.stepsOpen = false; // the setting is there
+  } else if (who.signedOut) Object.assign(who, { good: null, bad: null });
+  else who.bad = answer;
+  drawWho();
+}
+
+/* What the page knew about the server is no longer true, for example after a restart. */
+function askAgain() {
+  Object.assign(who, { good: null, bad: null, side: null, sideBad: null, since: Date.now() });
+  drawWho();
+  askWho(true);
+}
+
+/* The Dashboard, or the browser tab, comes on screen. */
+function resumeWho() {
+  who.since = Date.now();
+  if (!within(who.sideAt, WHO_GOOD_FOR)) Object.assign(who, { side: null, sideBad: null });
+  if (who.good?.state === "no-tty") who.goodAt = who.since; // no list, and the steps may be open
+  if (!within(who.goodAt, WHO_GOOD_FOR)) who.good = null;
+  if (!within(who.asked, WHO_GOOD_FOR)) Object.assign(who, { bad: null, signedOut: false });
+  drawWho();
+  askWho();
+}
+
+function whoTick() {
+  if (document.hidden) return;
+  if (!within(who.asked, WHO_EVERY)) askWho();
+  drawWho(); // an old answer goes, also when no new one comes
+}
+
+/* Changes only what differs from what is there, so that marked text stays marked. */
+function drawWho() {
+  const now = whoNow();
+  const draw = (part, key, how) => {
+    if (who.drawn[part] === (key = JSON.stringify(key))) return;
+    who.drawn[part] = key;
+    how();
+  };
+  const [, number, below] = WHO_TEXTS[now.state] || ["", String(now.clients), "Live"];
+  draw("card", [number, below], () => {
+    whoCard.querySelector(".value").textContent = number;
+    whoCard.querySelector(".sub").textContent = below;
+  });
+  draw("panel", [now.state, now.clients, now.drivers], () => drawWhoPanel(now));
+  if (document.hidden) return;
+  $(".live-dialog")?._drivers?.(); // the number of drivers in the open list of changes
+  const side = sideNow();
+  draw("lines", [side.state, side.docker, side.error, side.settings], () => {
+    drawDockerStatus(side);
+    drawTabDots(side);
+    dropUntrueNotes(side);
+  });
+}
+
+function drawWhoPanel(now) {
   const box = $("#clients-list");
-  const note = $("#clients-note");
-  if (!box) return;
-  const entries = live.current?.entrylist?.entries || [];
-  const online = live.clients_online;
-  if (note) note.textContent = online != null ? `${online} client(s) online per server log` : "";
+  const hadFocus = who.button && document.activeElement === who.button;
+  who.button = null;
+  const text = WHO_TEXTS[now.state]?.[0];
+  if (now.state === "no-tty") box.replaceChildren(el("p", { class: "setup-text muted" }, text), ...setupSteps());
+  else if (now.state === "signed-out") {
+    who.button = el("button", { class: "setup-btn", onclick: () => window.open("/login", "_blank", "noopener") }, "Sign In");
+    box.replaceChildren(el("p", { class: "setup-text muted" }, text), who.button);
+  } else if (text || !now.clients) box.replaceChildren(el("div", { class: "muted" }, text || "Nobody is on the server."));
+  else box.replaceChildren(...driverRows(now));
+  if (hadFocus) $("#clients-title").focus({ preventScroll: true });
+}
 
-  const rows = [];
-  for (const e of entries) {
-    const drivers = Array.isArray(e.drivers) && e.drivers.length ? e.drivers : [null];
-    for (const d of drivers) rows.push({ entry: e, driver: d });
-  }
+function driverRows({ clients, drivers }) {
+  // role: Safari does not take a list without bullets as a list
+  const list = el("ul", { class: "clients", role: "list" }, ...drivers.map((d) => {
+    const car = (CARS.find(([v]) => v === d.carModel) || [])[1] || `Car model ${d.carModel}`;
+    return el("li", { class: "client-row" },
+      el("span", { class: "client-name" }, d.name || "Unnamed driver"),
+      d.raceNumber > 0 ? el("span", { class: "chip" }, `#${d.raceNumber}`) : null,
+      d.carModel >= 0 && d.carModel != null ? el("span", { class: "chip" }, car) : null);
+  }));
+  const rest = clients - drivers.length;
+  const line = `${rest}${drivers.length ? " more" : ""} connection${rest === 1 ? "" : "s"} without a driver name`;
+  return [drivers.length ? list : null, rest > 0 ? el("div", { class: "client-row muted" }, line) : null].filter(Boolean);
+}
 
-  box.innerHTML = "";
-  if (!rows.length) {
-    box.className = "muted";
-    box.textContent = online
-      ? `${online} client(s) online, but the server hasn't written driver details to its live entry list yet.`
-      : "No drivers connected yet — they appear here as clients join (live entry list).";
-    return;
-  }
-  box.className = "";
-  const catName = (n) => (DRIVER_CATEGORIES.find(([v]) => v === listValue(DRIVER_CATEGORIES, n)) || [])[1];
-  const carName = (n) => (CARS.find(([v]) => v === listValue(CARS, n)) || [])[1] || `Car ${notInList(n, true)}`;
-  for (const { entry, driver } of rows) {
-    const row = el("div", { class: "client-row" });
-    if (driver) {
-      const name = [driver.firstName, driver.lastName].filter(Boolean).join(" ")
-        || driver.shortName
-        || (driver.playerID ? `Driver ${driver.playerID}` : "Unnamed driver");
-      row.appendChild(el("span", { class: "client-name" }, name));
-      const cat = catName(driver.driverCategory);
-      if (cat) row.appendChild(el("span", { class: "chip cat-" + cat.toLowerCase() }, cat));
-    } else {
-      row.appendChild(el("span", { class: "client-name muted" }, "Open car slot"));
-    }
-    if (entry.raceNumber != null && Number(entry.raceNumber) > 0) {
-      row.appendChild(el("span", { class: "chip" }, `#${entry.raceNumber}`));
-    }
-    if (entry.forcedCarModel != null && Number(entry.forcedCarModel) >= 0) {
-      row.appendChild(el("span", { class: "chip" }, carName(entry.forcedCarModel)));
-    }
-    if (entry.isServerAdmin === 1) {
-      row.appendChild(el("span", { class: "chip cat-platinum" }, "admin"));
-    }
-    box.appendChild(row);
-  }
+/* The README has the same steps in the same words. */
+const SETUP_STEPS = [
+  ["Unraid", [
+    "On the Docker tab, click the icon of the game container and choose Edit.",
+    "Switch on Advanced View at the top right.",
+    "In Extra Parameters, add `--tty`. Keep what is already there, with a space in between.",
+    "Click Apply."]],
+  ["Docker Compose", [
+    "Add `tty: true` to the service of the game server.",
+    "Run `docker compose up -d`."]],
+  ["docker run", [
+    "Remove the game container. The folder it shares with this app stays.",
+    "Create it again with the same command plus `--tty`."]],
+  ["Another tool", "Switch on the container option called TTY, then let the tool create the container again."],
+];
+
+function setupSteps() {
+  const withCode = (tag, text, attrs = {}) => el(tag, attrs, ...text.split("`").map((t, i) => (i % 2 ? el("code", {}, t) : t)));
+  const steps = el("div", { class: "setup-steps", id: "setup-steps" },
+    el("p", { class: "dialog-warning" }, "⚠ Do this while nobody is racing. It disconnects everyone who is on the server."),
+    ...SETUP_STEPS.flatMap(([title, todo]) => [el("h3", {}, title),
+      Array.isArray(todo) ? el("ol", {}, ...todo.map((t) => withCode("li", t))) : withCode("p", todo)]),
+    el("p", { class: "muted" }, "Restart Server in this app is not enough, because a restart keeps the old container settings. Once the game server runs with the new setting, this panel shows the drivers by itself."));
+  const button = who.button = el("button", { class: "setup-btn", "aria-controls": "setup-steps", onclick: () => show(!who.stepsOpen) });
+  const show = (open) => {
+    who.stepsOpen = open;
+    steps.classList.toggle("hidden", !open);
+    button.setAttribute("aria-expanded", String(open));
+    button.textContent = open ? "Hide Setup Steps" : "Show Setup Steps";
+  };
+  show(who.stepsOpen);
+  return [button, steps];
 }
 
 function fmtAge(ms) {
@@ -1468,701 +1832,64 @@ function renderActivity(events, health) {
   }
 }
 
-async function loadDockerStatus() {
+/* The line under Game container and the block in the sidebar. */
+function drawDockerStatus({ state, docker, error, settings }) {
   const box = $("#docker-status");
-  const side = $("#sidebar-docker-status");
-  try {
-    const s = await api("/api/docker/status");
-    if (s.ok) {
-      box.innerHTML = `<span class="dot ${s.running ? "ok" : "bad"}"></span>${s.container}: <strong>${s.status}</strong>`;
-      if (side) side.innerHTML = `<span class="dot ${s.running ? "ok" : "bad"}"></span>server ${s.running ? "running" : "stopped"}`;
-    } else {
-      box.replaceChildren(el("span", { class: "dot warn" }), `${s.error}${s.hint ? " — " + s.hint : ""}`);
-      if (side) side.innerHTML = `<span class="dot warn"></span>status unknown`;
-    }
-  } catch (e) {
-    box.textContent = "⚠ " + e.message;
-    if (side) side.textContent = "⚠ status unavailable";
+  const dot = (kind) => el("span", { class: "dot " + kind });
+  let line;
+  if (docker?.ok) {
+    // Docker counts a paused or restarting container as running. Nobody can play on it.
+    const up = docker.status === "running";
+    box.replaceChildren(dot(up ? "ok" : "bad"), `${docker.container}: `, el("strong", {}, titleCase(docker.status)));
+    line = up ? ["ok", "Server Running"] : ["bad", "Server Stopped"];
+  } else if (docker?.error) {
+    box.replaceChildren(dot("warn"), `${docker.error}${docker.hint ? " — " + docker.hint : ""}`);
+    line = ["warn", "Status Unknown"];
+  } else if (state === "checking") {
+    line = ["idle", box.textContent = "Checking…"];
+  } else {
+    box.replaceChildren(...(error ? ["⚠ " + error] : [dot("warn"), "Status Unknown"]));
+    line = ["warn", error ? "Status Unavailable" : "Status Unknown"];
   }
+  drawStatusBlock(line, settingsLine(settings, state));
 }
 
-/* ============================================================
-   Presets
-   ============================================================ */
-/* Mirrors PresetStore.slugify on the server so the hints show the real file name. */
-function presetSlug(name) {
-  return name.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || "preset";
+/* The second line of the block: light, text, and whether the block is a button. */
+function settingsLine(settings, state) {
+  if (settings?.state === "waiting") return ["warn", `${settings.count} Change${settings.count === 1 ? "" : "s"} Not Live`, true];
+  if (settings?.state === "live") return ["ok", "Saved Settings Are Live", false];
+  if (settings?.state === "stopped") return ["idle", "Saved Settings Load on Start", false];
+  if (settings?.state === "checking" || (!settings && state === "checking")) return ["idle", "Checking Settings…", false];
+  return ["idle", "Can't Compare Settings", true];
 }
 
-/* A saved preset's buttons act on its real file, p.file from GET /api/presets.
-   Its slug may differ: a file may have no name, or a stem that is not a slug. */
-function presetUrl(p) {
-  return `/api/presets/${encodeURIComponent(p.file)}`;
-}
-
-/* What a card and its messages call a preset: label, name, else the file name. */
-function presetTitle(p) {
-  return [p.label, p.name].find((v) => typeof v === "string" && v.trim()) || p.file;
-}
-
-/* "Dec 18, 1:38 PM" from an ISO timestamp; "" when absent or unparseable. */
-function fmtStamp(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return "";
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" })
-    + ", " + d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-}
-
-/* Friendly section name (from the tab list) for a config file key. */
-function sectionLabel(file) {
-  if (file === "settings") return "Race Options"; // presets leave out the server values of that tab
-  return configLabel(file);
-}
-
-async function loadPresets() {
-  const body = $("#body-presets");
-  body.innerHTML = '<p class="muted">loading…</p>';
-
-  let existing = [];
-  try { existing = (await api("/api/presets")).presets || []; } catch (e) { /* hints still work without the list */ }
-  const existingSlugs = new Set(existing.map((p) => p.file)); // the files that saving may replace
-
-  body.innerHTML = "";
-
-  /* ---- save panel ---- */
-  const savePanel = el("div", { class: "panel" });
-  savePanel.appendChild(el("h2", {}, "Save a preset"));
-  savePanel.appendChild(el("p", { class: "hint muted", style: "margin:0 0 14px" },
-    "Saves the current race settings: race weekend, rules, assists, entry list, balance of performance and race options. Server name, passwords, car slots and network settings stay with the server."));
-
-  const mkField = (label, tip, input) => {
-    const f = el("div", { class: "field" });
-    const lab = el("label", {});
-    lab.appendChild(document.createTextNode(label));
-    lab.appendChild(tipIcon(tip));
-    f.append(lab, input);
-    return f;
-  };
-
-  const nameInput = el("input", { type: "text", maxlength: "64", placeholder: "preset name, e.g. league-night" });
-  const labelInput = el("input", { type: "text", maxlength: "100", placeholder: "display label, e.g. League Night" });
-  const nameHint = el("p", { class: "preset-hint" });
-  const overwriteHint = el("p", { class: "preset-hint warn hidden" });
-
-  const nameField = mkField("Preset Name", "Short identifier used in the preset file name, e.g. league-night", nameInput);
-  const hintBox = el("div", { class: "preset-hints" });
-  hintBox.append(nameHint, overwriteHint);
-  nameField.append(hintBox);
-  const labelField = mkField("Display Label", "Friendly name shown in the preset list — defaults to the preset name if left blank", labelInput);
-  const saveBtn = el("button", { class: "primary" }, "Save Current Race Settings as Preset");
-
-  const refreshHints = () => {
-    const raw = nameInput.value.trim();
-    const slug = presetSlug(raw);
-    nameHint.textContent = raw ? `Saved as presets/${slug}.json` : "";
-    const clash = Boolean(raw) && existingSlugs.has(slug);
-    overwriteHint.textContent = clash ? `⚠ Preset “${slug}” exists — saving asks first` : "";
-    overwriteHint.classList.toggle("hidden", !clash);
-  };
-  nameInput.addEventListener("input", refreshHints);
-
-  saveBtn.onclick = async () => {
-    const name = nameInput.value.trim();
-    if (!name) { toast("Give the preset a name", "err"); nameInput.focus(); return; }
-    saveBtn.disabled = true;
-    try {
-      const all = await api("/api/config");
-      const preset = { name, label: labelInput.value.trim() || titleCase(name), configs: all };
-      const send = (overwrite) => api("/api/presets", { method: "POST", body: JSON.stringify({ ...preset, overwrite }) });
-      let res;
-      try {
-        res = await send(false);
-      } catch (e) {
-        if (e.status !== 409) throw e;
-        // The list on this page may be out of date, so ask the server what would be lost.
-        const slug = presetSlug(name);
-        let old;
-        try { old = (await api("/api/presets")).presets.find((p) => p.file === slug); } catch (e) { /* the question then shows the file name */ }
-        if (!confirm(`Saving “${name}” will replace the preset “${old ? presetTitle(old) : slug}” (presets/${slug}.json). This cannot be undone.`)) return;
-        res = await send(true);
-      }
-      toast(res.replaced ? `Preset “${name}” replaced` : `Preset “${name}” saved`, "ok");
-      nameInput.value = "";
-      labelInput.value = "";
-      refreshHints();
-      loadPresets();
-    } catch (e) {
-      if (e.problems) showProblems("Preset not saved", e, "Open the tabs named to fix them.");
-      else toast("Save failed: " + e.message, "err");
-    } finally {
-      saveBtn.disabled = false;
-    }
-  };
-  for (const input of [nameInput, labelInput]) {
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); } });
+function drawStatusBlock(server, [kind, text, isButton]) {
+  let block = $("#status-block");
+  if ((block.localName === "button") !== isButton) {
+    const hadFocus = document.activeElement === block;
+    const next = isButton
+      ? el("button", { type: "button", id: "status-block", onclick: (ev) => openChanges(ev) })
+      : el("div", { id: "status-block" });
+    next.append(...block.childNodes);
+    block.replaceWith(next);
+    block = next;
+    if (hadFocus) $(".sidebar .restart-btn").focus({ preventScroll: true });
   }
-
-  savePanel.appendChild(el("div", { class: "preset-save-row" }, nameField, labelField, saveBtn));
-  body.appendChild(savePanel);
-
-  /* ---- saved presets ---- */
-  const listPanel = el("div", { class: "panel" });
-  listPanel.appendChild(el("div", { class: "panel-head" },
-    el("h2", {}, "Saved presets"),
-    el("button", { onclick: () => openImportDialog(existingSlugs) }, "Import Preset")));
-  if (!existing.length) {
-    listPanel.appendChild(el("p", { class: "muted" }, "No presets yet — save your first one above."));
-  }
-  for (const p of existing) {
-    const card = el("div", { class: "preset-card" });
-    const info = el("div");
-    info.appendChild(el("strong", {}, presetTitle(p)));
-    const sections = p.configs ? Object.keys(p.configs) : [];
-    const bits = [];
-    if (sections.length) bits.push(`${sections.length} section${sections.length === 1 ? "" : "s"}`);
-    else if (!p._error) bits.push("no race settings");
-    const stamp = fmtStamp(p.updated_at || p.created_at);
-    if (stamp) bits.push(`updated ${stamp}`);
-    if (bits.length || p.problems) {
-      const meta = el("div", { class: "preset-meta" }, bits.join(" · "));
-      if (p.problems) {
-        // Counted by the server with the same check Apply and Export use.
-        if (bits.length) meta.appendChild(document.createTextNode(" · "));
-        meta.appendChild(el("span", {
-          class: "needs-fixing",
-          title: "Apply and Export will list the problems. Delete the preset, or save it again from corrected settings.",
-        }, `⚠ needs fixing (${p.problems} problem${p.problems === 1 ? "" : "s"})`));
-      }
-      info.appendChild(meta);
-    }
-    if (sections.length) {
-      info.appendChild(el("div", { class: "chips" }, ...sections.map((s) => el("span", { class: "chip" }, sectionLabel(s)))));
-    }
-    const actions = el("div", { class: "preset-actions" });
-    actions.appendChild(el("button", { class: "small", onclick: (ev) => togglePreview(p, card, ev.target) }, "Preview"));
-    if (sections.length && !p._error) {
-      actions.appendChild(el("button", {
-        class: "small",
-        title: "Downloads race settings only. Includes driver names, nationalities and Steam IDs from the entry list.",
-        onclick: () => exportPreset(p),
-      }, "Export"));
-    }
-    actions.appendChild(el("button", { class: "small primary", onclick: () => applyPreset(p) }, "Apply"));
-    actions.appendChild(el("button", { class: "small danger", onclick: () => deletePreset(p) }, "Delete"));
-    card.append(info, actions);
-    listPanel.appendChild(card);
-  }
-  body.appendChild(listPanel);
-}
-
-/* Forget cached config tabs after the live config changed, and refresh the open one. */
-function reloadConfigTabs() {
-  for (const k of Object.keys(loadedData)) delete loadedData[k];
-  const active = $(".tab.active");
-  if (active) { const id = active.id.replace("tab-", ""); const tab = CONFIG_TABS.find((t) => t.id === id); if (tab?.file) loadConfig(tab.file, id); }
-}
-
-/* Apply on a preset's card. */
-function applyPreset(p) {
-  const dialog = el("dialog", { class: "import-dialog", "aria-labelledby": "import-title" });
-  guardDialog(dialog, () => dialog.remove());
-  document.body.appendChild(dialog);
-  return openApplyQuestion(dialog, {
-    label: presetTitle(p),
-    url: presetUrl(p),
-    entries: p.configs?.entrylist?.entries,
-    empty: !p._error && !Object.keys(p.configs || {}).length,
+  block.className = "status-block" + (kind === "warn" ? " waiting" : "");
+  if (isButton) block.setAttribute("aria-label", `${server[1]}, ${text}`);
+  [[server[0], "#sidebar-docker-status", server[1]], [kind, "#sidebar-settings-status", text]].forEach(([light, id, words], i) => {
+    block.children[i].children[0].className = "dot " + light;
+    $(id).textContent = words;
   });
 }
 
-/* Keep the dialog open while dialog._busy is set. A browser can close it all the same, for example
-   on a second Escape or the back gesture of a phone; then it is opened again. */
-function guardDialog(dialog, onClosed) {
-  dialog.addEventListener("cancel", (e) => { if (dialog._busy) e.preventDefault(); });
-  dialog.addEventListener("close", () => {
-    if (dialog.open) return; // opened again before this event arrived
-    if (dialog._busy) dialog.showModal();
-    else onClosed();
-  });
-}
-
-/* `text` with a full stop, unless it already ends like a sentence. */
-const sentence = (text) => /[.!?]$/.test(text) ? text : text + ".";
-
-/* True only if Docker says that the game server is not running. Asked afresh, because the sidebar
-   may be out of date. False when the state is not known: no Docker, no container, an error, or no
-   answer in time. A paused or restarting container counts as running, as in Docker. */
-async function serverStopped() {
-  const answer = api("/api/docker/status").catch(() => null);
-  const late = new Promise((done) => setTimeout(() => done(null), 2000));
-  const s = await Promise.race([answer, late]);
-  return Boolean(s?.ok) && s.running === false && s.status !== "unknown"; // "unknown": Docker did not say
-}
-
-/* What applying `entries`, the entry list of a preset, takes away from the live one. */
-async function entryListWarnings(entries, stopped) {
-  if (!Array.isArray(entries)) return []; // forceEntryList alone does not replace the list
-  const warnings = ["This preset has an entry list. It will replace your current one."];
-  const again = "To restore them, tick your admins again in the Entry List tab " + (stopped ? "before you start the server." : "and restart.");
-  // Steam IDs of the drivers in entries with the Server Admin tick.
-  const admins = (list) => (Array.isArray(list) ? list : [])
-    .filter((e) => isRow(e) && (e.isServerAdmin === 1 || e.isServerAdmin === true))
-    .flatMap((e) => (Array.isArray(e.drivers) ? e.drivers : [])).map((d) => d?.playerID);
-  try {
-    const live = await api("/api/config/entrylist"); // the cached copy may be out of date
-    const kept = admins(entries);
-    if (admins(live?.entries).some((id) => !kept.includes(id))) {
-      warnings.push(`Your current list has Server Admin ticks that this preset does not have. They will be lost. ${again}`);
-    }
-  } catch (e) {
-    warnings.push(`Server Admin ticks in your current list may be lost. ${again}`);
-  }
-  return warnings;
-}
-
-/* Ask what to do with a preset, before anything is written. Apply and import share this.
-   job: label, url, entries (undefined without an entry list), empty (no race settings);
-   an import also has save(), which stores the preset, and back(err), for when that failed. */
-async function openApplyQuestion(dialog, job) {
-  const title = el("h2", { id: "import-title" }, `${job.save ? "Import" : "Apply"} “${job.label}”?`);
-  // detail > 1: the second click of a double click, perhaps meant for the button that was here before.
-  const closer = (label) => el("button", { type: "button", onclick: (ev) => { if (!(ev.detail > 1)) dialog.close(); } }, label);
-  const cancelBtn = closer("Cancel");
-  dialog.classList.add("apply-dialog");
-  dialog.replaceChildren(title, el("p", { class: "muted" }, "Checking the server…"),
-    el("div", { class: "dialog-actions" }, cancelBtn));
-  // Open before waiting, so that a second click on Apply cannot open a second dialog.
-  if (!dialog.open) dialog.showModal();
-  cancelBtn.focus();
-
-  const stopped = await serverStopped();
-  const warnings = await entryListWarnings(job.entries, stopped);
-  if (!dialog.open) return; // cancelled meanwhile
-  // From here on nobody can type in a tab: the dialog is modal and stays open during the work.
-  const unsaved = unsavedTabs();
-  if (unsaved.length) {
-    warnings.push(`Unsaved changes in ${unsaved.join(", ")} will be lost if you select ${stopped ? "No" : "Yes or No"}. ${job.save ? "Import Only and Cancel keep" : "Cancel keeps"} them.`);
-  }
-
-  const status = el("p", { class: "muted", role: "status" });
-  const choice = (label, doing, apply, restart, attrs = {}) => el("button", { type: "button", ...attrs, onclick: async (ev) => {
-    if (dialog._busy || ev.detail > 1) return;
-    dialog._busy = true;
-    for (const b of buttons) b.disabled = true;
-    status.textContent = doing;
-    let result;
-    try {
-      // The server may have stopped since the question was asked. Then write nothing and ask again.
-      result = restart && await serverStopped() ? { askAgain: true } : await usePreset(job, apply, restart, stopped);
-    } finally { dialog._busy = false; }
-    if (result.done) { dialog.close(); toast(result.done, "ok"); return; }
-    if (!dialog.open) dialog.showModal();
-    if (result.askAgain) return openApplyQuestion(dialog, job);
-    if (result.notSaved) { job.back(result.notSaved); return; }
-    const closeBtn = closer("Close");
-    title.textContent = result.title;
-    dialog.replaceChildren(title, el("p", { class: "dialog-error", role: "alert" }, result.text),
-      ...(result.err?.problems ? [problemList(result.err.problems, result.err.count)] : []),
-      el("div", { class: "dialog-actions" }, closeBtn));
-    closeBtn.focus();
-  } }, label);
-  const yesBtn = choice("Yes, Apply and Restart", "Applying and restarting…", true, true,
-    stopped ? { class: "unavailable", "aria-describedby": "restart-unavailable" } : { class: "primary" });
-  yesBtn.disabled = stopped;
-  const buttons = [
-    yesBtn,
-    choice("No, Apply Only", "Applying…", true, false),
-    ...(job.save ? [choice("Import Only", "Importing…", false, false)] : []),
-    cancelBtn, // last, and with the focus, so that pressing Enter by accident changes nothing
-  ];
-
-  dialog.replaceChildren(
-    title,
-    ...(job.empty ? [el("p", {}, "This preset has no race settings, so applying it changes nothing.")] : []),
-    stopped ? el("p", { class: "dialog-warning", id: "restart-unavailable" },
-      "⚠ Restarting is disabled because the server is currently not running.")
-      : el("p", { class: "dialog-warning" },
-        "⚠ Selecting Yes will restart the server. Anyone connected will be disconnected and the current session will end."),
-    el("p", {}, stopped ? "Selecting No will apply the settings. They will take effect when the server is started."
-      : "Selecting No will apply the settings, but they won't take effect until the server is restarted."),
-    ...(job.save ? [el("p", {}, "Selecting Import Only will save the preset to your list. Your current settings will not change.")] : []),
-    ...warnings.map((w) => el("p", { class: "dialog-warning" }, `⚠ ${w}`)),
-    status, el("div", { class: "dialog-actions" }, ...buttons));
-  cancelBtn.focus({ preventScroll: true }); // on a small screen the text must be read first
-  dialog.scrollTop = 0;
-}
-
-/* Save (import only), apply, restart: each step only after the one before it worked. `stopped`:
-   the server was not running when the question was asked. Returns
-   { done: message }, { notSaved: error }, or { title, text, err } to show in the dialog. */
-async function usePreset(job, apply, restart, stopped) {
-  if (job.save) {
-    try { await job.save(); } catch (e) { return { notSaved: e }; }
-    loadPresets();
-    if (!apply) return { done: `Preset “${job.label}” imported` };
-  }
-
-  let res;
-  try {
-    res = await api(`${job.url}/apply`, { method: "POST" });
-  } catch (e) {
-    const reason = e.status === 404 ? "The preset no longer exists" : e.message;
-    // Every answer below 500 is given before the first file is written, so the tabs keep their edits.
-    if (e.status < 500) {
-      return { title: "Preset not applied", err: e,
-        text: `${job.save ? "The preset was imported, but it was not applied. " : ""}${sentence(reason)}${e.problems ? "" : " No changes were made."} The server was not restarted.` };
-    }
-    // Anything else, such as a disk error or a lost connection, can come after some or all of the
-    // files were written. An open tab must not save its old values over them.
-    reloadConfigTabs();
-    return { title: "Apply failed",
-      text: `${job.save ? "The preset was imported, but applying it failed" : "Applying the preset failed"}: ${sentence(reason)} Some settings may already have changed. Check them in their tabs. The server was not restarted.` };
-  }
-  reloadConfigTabs();
-  if (!restart) {
-    const updated = res.applied ? ` — updated: ${res.applied.join(", ") || "nothing"}` : "";
-    const next = res.applied?.length === 0 ? ""
-      : stopped ? " The new settings take effect when the server is started." : " Restart the server to use the new settings.";
-    return { done: `${job.save ? "Imported and applied" : "Applied"} “${job.label}”${updated}.${next}` };
-  }
-
-  let problem = "";
-  try {
-    const r = await api("/api/docker", { method: "POST", body: JSON.stringify({ action: "restart" }) });
-    if (!r.ok) problem = r.error || "no response from Docker";
-  } catch (e) { problem = e.message; }
-  setTimeout(loadDockerStatus, 1500);
-  if (!problem) return { done: `“${job.label}” is now active. The server is restarting.` };
-  return { title: "Restart not confirmed",
-    text: `The preset was ${job.save ? "imported and " : ""}applied, but the restart was not confirmed: ${sentence(problem)} Check the server status on the Dashboard.` };
-}
-
-/* Download a preset as a portable file. Uses fetch rather than a plain link so
-   errors become a message and an expired session goes to the login page. */
-async function exportPreset(p) {
-  try {
-    const r = await fetch(`${presetUrl(p)}/export`);
-    if (r.status === 401) { window.location.href = "/login"; return; }
-    if (!r.ok) {
-      const body = await r.json().catch(() => ({}));
-      throw apiError(r.status, body);
-    }
-    const url = URL.createObjectURL(await r.blob());
-    const a = el("a", { href: url, download: `${presetSlug(p.file)}.accpreset.json` });
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    toast(`Exported “${presetTitle(p)}”`, "ok");
-  } catch (e) {
-    if (e.problems) showProblems("Preset not exported", e);
-    else toast("Export failed: " + e.message, "err");
-  }
-}
-
-/* ---- import dialog ---- */
-const MAX_IMPORT_BYTES = 1024 * 1024; // same limit as preset_transfer.py
-
-/* Choose a file and name it. The server checks it, then openApplyQuestion() asks what to
-   do with it. A 409 adds the slug to existingSlugs. */
-function openImportDialog(existingSlugs) {
-  const dialog = el("dialog", { class: "import-dialog", "aria-labelledby": "import-title" });
-
-  // Without this, a file dropped outside the drop zone replaces the whole app.
-  const blockDrop = (e) => e.preventDefault();
-  window.addEventListener("dragover", blockDrop);
-  window.addEventListener("drop", blockDrop);
-  guardDialog(dialog, () => {
-    window.removeEventListener("dragover", blockDrop);
-    window.removeEventListener("drop", blockDrop);
-    dialog.remove();
-  });
-
-  let file = null;
-  let uploading = false;
-
-  const fileInput = el("input", { type: "file", accept: ".json,application/json", class: "hidden" });
-  const chooseBtn = el("button", { type: "button", onclick: () => fileInput.click() }, "Choose File");
-  const fileName = el("p", { class: "import-file muted" }, "No file chosen");
-  const dropZone = el("div", { class: "drop-zone" },
-    el("p", {}, "Drag a preset file here, or choose a file"), chooseBtn, fileInput, fileName);
-
-  const nameInput = el("input", { type: "text", id: "import-name", maxlength: "64", placeholder: "preset name, e.g. league-night" });
-  const nameHint = el("p", { class: "preset-hint" });
-  const labelInput = el("input", { type: "text", id: "import-label", maxlength: "100", placeholder: "display label, e.g. League Night" });
-
-  const replaceText = el("p", { class: "preset-hint warn" });
-  const replaceBox = el("input", { type: "checkbox", id: "import-replace" });
-  const replaceWarning = el("div", { class: "replace-warning hidden" }, replaceText,
-    el("div", { class: "toggle-row" }, replaceBox, el("label", { for: "import-replace" }, "Replace existing preset")));
-
-  const errorLine = el("p", { class: "dialog-error hidden", role: "alert" });
-  const problemsBox = el("div");
-  const importBtn = el("button", { type: "button", class: "primary" }, "Import");
-  const cancelBtn = el("button", { type: "button", onclick: () => dialog.close() }, "Cancel");
-  const fields = el("fieldset", {}, dropZone,
-    el("div", { class: "field" }, el("label", { for: "import-name" }, "Preset Name"), nameInput, nameHint),
-    el("div", { class: "field" }, el("label", { for: "import-label" }, "Display Label (optional)"), labelInput),
-    replaceWarning);
-
-  /* `err` with a problem list adds the list under the message. */
-  const showError = (msg, err = null) => {
-    errorLine.textContent = msg;
-    errorLine.classList.toggle("hidden", !msg);
-    problemsBox.replaceChildren(...(msg && err?.problems ? [problemList(err.problems, err.count)] : []));
-  };
-  const refresh = () => {
-    const name = nameInput.value.trim();
-    const slug = presetSlug(name);
-    const clash = Boolean(name) && existingSlugs.has(slug);
-    nameHint.textContent = name ? `Saved as presets/${slug}.json` : "";
-    replaceText.textContent = clash ? `⚠ A preset named “${slug}” already exists` : "";
-    replaceWarning.classList.toggle("hidden", !clash);
-    fileName.textContent = file ? file.name : "No file chosen";
-    fields.disabled = uploading;
-    importBtn.disabled = uploading || !file || !name || (clash && !replaceBox.checked);
-    importBtn.textContent = uploading ? "Checking…" : "Import";
-  };
-  const nameChanged = () => { replaceBox.checked = false; refresh(); };
-
-  const typed = new Set(); // fields the user filled in; choosing a file never changes these
-  const prefill = (info) => {
-    for (const [input, value] of [[nameInput, info?.name], [labelInput, info?.label]]) {
-      if (!typed.has(input)) input.value = typeof value === "string" ? value.trim().slice(0, input.maxLength) : "";
-    }
-  };
-
-  const selectFile = async (picked) => {
-    let problem = "";
-    if (!picked.name.toLowerCase().endsWith(".json")) problem = "Choose a preset file with a name ending in .json";
-    else if (picked.size > MAX_IMPORT_BYTES) problem = "The file is too large (limit 1 MB)";
-    file = problem ? null : picked;
-    replaceBox.checked = false; // the user agreed to it for the previous file
-    if (!problem) prefill(null); // forget what the previous file filled in
-    showError(problem);
-    refresh();
-    if (problem) return;
-
-    let text;
-    try {
-      text = await picked.text();
-    } catch (e) { // e.g. a folder, or a file deleted since it was chosen
-      if (file !== picked) return;
-      file = null;
-      showError("The file could not be read");
-      refresh();
-      return;
-    }
-    if (file !== picked) return; // another file was chosen meanwhile
-    let info;
-    try { info = JSON.parse(text)?.preset; } catch (e) { /* the server gives the final answer */ }
-    prefill(info);
-    refresh();
-  };
-
-  fileInput.addEventListener("change", () => {
-    const picked = fileInput.files[0];
-    if (picked) selectFile(picked);
-    fileInput.value = ""; // so that choosing the same file again fires "change"
-  });
-  dropZone.addEventListener("dragover", () => dropZone.classList.toggle("dragging", !uploading));
-  dropZone.addEventListener("dragleave", (e) => {
-    if (!dropZone.contains(e.relatedTarget)) dropZone.classList.remove("dragging");
-  });
-  dropZone.addEventListener("drop", (e) => {
-    dropZone.classList.remove("dragging");
-    const dropped = e.dataTransfer.files;
-    if (uploading || !dropped.length) return;
-    if (dropped.length > 1) showError("Choose one file at a time");
-    else selectFile(dropped[0]);
-  });
-  nameInput.addEventListener("input", nameChanged);
-  replaceBox.addEventListener("change", refresh);
-  for (const input of [nameInput, labelInput]) {
-    input.addEventListener("input", () => { if (input.value.trim()) typed.add(input); else typed.delete(input); });
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); importBtn.click(); } });
-  }
-
-  const failed = (e, more = "") => {
-    uploading = false;
-    if (e.status === 409) { existingSlugs.add(presetSlug(nameInput.value.trim())); replaceBox.checked = false; }
-    refresh();
-    showError(`Import failed: ${more ? sentence(e.message) + more : e.message}`, e);
-  };
-
-  importBtn.onclick = async () => {
-    const name = nameInput.value.trim();
-    const label = labelInput.value.trim() || titleCase(name);
-    const fd = new FormData(); // sent twice, so that what is saved is what was checked
-    // Empty headers: the browser must set the multipart boundary itself. A reply without a slug
-    // must stop the import: applying could then use an older preset with this name.
-    const send = async (path) => {
-      const res = await api(path, { method: "POST", body: fd, headers: {} });
-      if (!res.slug) throw new Error("The server's reply could not be read");
-      return res;
-    };
-    uploading = true;
-    showError("");
-    refresh();
-    try {
-      fd.append("file", new Blob([await file.arrayBuffer()]), file.name);
-      fd.append("name", name);
-      fd.append("label", label);
-      fd.append("overwrite", String(replaceBox.checked));
-      const found = await send("/api/presets/import/check");
-      if (!dialog.open) return; // cancelled; nothing was saved
-      openApplyQuestion(dialog, {
-        label: found.label,
-        url: `/api/presets/${found.slug}`,
-        entries: found.has_entries ? [] : undefined, // an import never brings Server Admin ticks
-        save: () => send("/api/presets/import"),
-        back: (e) => {
-          dialog.classList.remove("apply-dialog");
-          dialog.replaceChildren(...form);
-          const refused = e.status < 500;
-          failed(e, refused ? " Nothing was saved or applied."
-            : " The preset may have been saved. Nothing was applied and the server was not restarted.");
-          if (!refused) loadPresets();
-        },
-      });
-    } catch (e) { failed(e); }
-  };
-
-  const form = [
-    el("h2", { id: "import-title" }, "Import preset"),
-    el("p", { class: "hint muted" }, "Checks the file, then asks what to do with it. Nothing is saved before you choose."),
-    fields, errorLine, problemsBox,
-    el("div", { class: "dialog-actions" }, cancelBtn, importBtn)];
-  dialog.append(...form);
-  refresh();
-  document.body.appendChild(dialog);
-  dialog.showModal();
-}
-
-async function deletePreset(p) {
-  if (!confirm(`Delete preset “${presetTitle(p)}”? This cannot be undone.`)) return;
-  try {
-    await api(presetUrl(p), { method: "DELETE" });
-    toast("Preset deleted", "ok");
-    loadPresets();
-  } catch (e) { toast("Delete failed: " + e.message, "err"); }
-}
-
-/* A config value as the comparisons show it: as the form does for a tick box or a list to pick from,
-   else as it is stored. `exact` shows text in quotes, for text in lists. */
-function fmtVal(v, { field, exact = false } = {}) {
-  if (v == null || (v === "" && !exact)) return "—";
-  if (field?.type === "toggle" && [0, 1, true, false].includes(v)) return Number(v) ? "On" : "Off";
-  if (field?.options) {
-    const options = optionsOf(field), value = listValue(options, field.flag && typeof v === "boolean" ? Number(v) : v);
-    const option = options.find(([o]) => o === value);
-    if (option) return option[1];
-  }
-  const s = typeof v === "string" && !exact ? prettyName(v) : JSON.stringify(v);
-  return s.length > 60 ? s.slice(0, 57) + "…" : s;
-}
-
-/* One change as a row: name, then old → new (or just new + a "new" tag). `change` comes from
-   changesIn(). how: `tag` says whose change it is; `words` adds the words that a screen reader needs,
-   and a tag for a setting that is gone. `second`: another change of the same setting, as [change, how]. */
-function diffRow(change, how = {}, second = null) {
-  const row = el("div", { class: "diff-row" }, el("span", { class: "diff-key" }, change.name));
-  const vals = [diffVals(change, how), ...(second ? [diffVals(...second)] : [])];
-  row.appendChild(second ? el("div", { class: "diff-sides" }, ...vals) : vals[0]);
-  return row;
-}
-
-function diffVals({ field, before, after, inList, secret }, { tag, words } = {}) {
-  const vals = el("span", { class: "diff-vals" });
-  const add = (cls, text) => vals.append(el("span", { class: cls }, text));
-  const say = (text) => { if (words) add("sr-only", text); };
-  if (secret) add("diff-new", "changed (not shown)");
-  else {
-    let texts = [before, after].map((v) => fmtVal(v, { field, exact: inList }));
-    // Different in the file but alike in the form, such as true and 1: say what the file has.
-    if (texts[0] === texts[1]) texts = [before, after].map((v) => (v == null ? "—" : fmtVal(v, { exact: true })));
-    if (before != null) {
-      say("from ");
-      add("diff-old", texts[0]);
-      add("diff-arrow", "→");
-      say(" to ");
-    }
-    add("diff-new", texts[1]);
-    if (before == null) add("diff-tag", "new");
-    if (words && texts[1] === "—") add("diff-tag gone", "removed");
-  }
-  if (tag) add("diff-tag " + tag, tag);
-  return vals;
-}
-
-/* The changes between two values of the setting `key`, as [{ name, field, before, after, secret,
-   inList }]. `fields` are the settings of its level, see fieldsOf(). Names are the labels of the form;
-   a setting without one keeps its own name. Lists of rows are compared row by row, by position,
-   because a save or an apply replaces the whole list: "Entry 2 › Driver 1 › Nationality", 2, 14.
-   `same` compares two values. */
-const ROW_NAMES = { entries: "Entry", sessions: "Session", drivers: "Driver" };
-const sameJson = (a, b) => (a == null && b == null) || JSON.stringify(a) === JSON.stringify(b);
-function changesIn(fields, key, before, after, same = sameJson, prefix = "") {
-  const field = fields?.find((f) => f.key === key);
-  const change = (name, a, b, more) => ({ name: prefix + name, before: a, after: b, inList: prefix !== "", ...more });
-  if (same(before, after)) return [];
-  if (!ROW_NAMES[key] || !Array.isArray(before) || !Array.isArray(after)) {
-    return [change(field?.label || key, before, after, { field, secret: isPassword(key) })];
-  }
-  const out = [];
-  for (let i = 0; i < Math.max(before.length, after.length); i++) {
-    const [a, b, name] = [before[i], after[i], `${ROW_NAMES[key]} ${i + 1}`];
-    if (same(a, b)) continue;
-    if (isRow(a) && isRow(b)) {
-      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) out.push(...changesIn(field?.fields, k, a[k], b[k], same, `${prefix}${name} › `));
-    } else out.push(change(name, a, b, { inList: true }));
-  }
-  return out;
-}
-const MAX_PREVIEW_ROWS = 50; // per section
-
-async function togglePreview(p, card, btn) {
-  let box = card.querySelector(".preview");
-  if (box) { box.remove(); btn.textContent = "Preview"; return; }
-  btn.textContent = "Hide";
-  box = el("div", { class: "preview preset-diff" }, el("div", { class: "muted" }, "comparing with current config…"));
-  card.appendChild(box);
-  try {
-    const current = await api("/api/config");
-    box.innerHTML = "";
-    let changes = 0;
-    let unreadable = 0;
-    for (const [section, values] of Object.entries(p.configs || {})) {
-      const cur = current[section] || {};
-      if (cur && typeof cur === "object" && "_error" in cur) { // the live file is not valid JSON
-        unreadable++;
-        box.appendChild(el("div", { class: "diff-section" }, sectionLabel(section)));
-        box.appendChild(el("div", { class: "dialog-warning" },
-          `Current ${sectionLabel(section)}: ${cur._error}. Applying this preset will be refused until the file is fixed.`));
-        continue;
-      }
-      const rows = [];
-      for (const [key, val] of Object.entries(values || {})) {
-        const fields = fieldsOf(section), field = fields.find((f) => f.key === key);
-        if (!(key in cur)) rows.push({ name: field?.label || key, field, before: null, after: val });
-        else rows.push(...changesIn(fields, key, cur[key], val));
-      }
-      if (!rows.length) continue;
-      changes += rows.length;
-      box.appendChild(el("div", { class: "diff-section" }, sectionLabel(section)));
-      for (const r of rows.slice(0, MAX_PREVIEW_ROWS)) box.appendChild(diffRow(r));
-      if (rows.length > MAX_PREVIEW_ROWS) box.appendChild(el("div", { class: "muted" }, `…and ${rows.length - MAX_PREVIEW_ROWS} more`));
-    }
-    if (changes) {
-      box.appendChild(el("div", { class: "diff-note muted" },
-        `${changes} change${changes === 1 ? "" : "s"} — everything else stays as it is.`));
-    } else if (!unreadable) {
-      box.appendChild(el("div", { class: "muted" }, "No changes — the preset matches the current config."));
-    }
-  } catch (e) {
-    box.innerHTML = "";
-    box.appendChild(el("div", {}, "⚠ " + e.message));
+/* A dot on each tab whose settings are not live. It says nothing about unsaved edits. */
+function drawTabDots({ settings }) {
+  for (const { id, file } of CONFIG_TABS) {
+    const button = $(`#nav button[data-tab="${id}"]`), there = button.querySelector(".tab-dot");
+    const wanted = Boolean(file && settings?.changed.includes(file));
+    if (wanted && !there) button.append(el("span", { class: "dot warn tab-dot", role: "img", title: "Changes Not Live", "aria-label": "Changes Not Live" }));
+    if (!wanted) there?.remove();
   }
 }
 
@@ -2305,18 +2032,29 @@ async function loadAccount() {
   const saveBtn = el("button", { class: "primary" }, "Change Password");
   const state = el("span", { class: "muted" });
   saveBtn.onclick = async () => {
-    state.textContent = "saving…";
+    buttonNote(state, "Saving…");
     try {
       await api("/api/auth/password", {
         method: "POST",
         body: JSON.stringify({ current_password: cur.value, new_password: np.value, confirm_password: cp.value }),
+        confirmed: (r) => r.ok === true && typeof r.user === "string",
       });
-      state.textContent = "password updated ✓";
+      buttonNote(state, "Password Updated ✓");
       toast("Password changed", "ok");
       cur.value = np.value = cp.value = "";
     } catch (e) {
-      state.textContent = "⚠ " + e.message;
-      toast("Password change failed: " + e.message, "err");
+      if (e.unconfirmed) {
+        buttonNote(state, "⚠ Change Not Confirmed");
+        showMessage("Password change not confirmed", [notKnown("your password was changed"),
+          "Select Change Password again. If it then says “Current password is incorrect”, the new password is probably already in place.",
+          "Do not sign out before you know which password works. You can test it by signing in in a private window."], saveBtn);
+        return;
+      }
+      // Without an answer, or with one that a proxy made up, there is no message for the user.
+      const known = e.status < 500 && e.message !== `HTTP ${e.status}`;
+      const msg = known ? e.message : "Something went wrong. Please try again, or check the container log.";
+      buttonNote(state, "⚠ " + msg);
+      toast("Password change failed: " + msg, "err");
     }
   };
   saveBar.append(saveBtn, state);
@@ -2361,22 +2099,46 @@ showTab(initialTab());
 loadDashboard();
 syncAccount();
 
+/* The sign-in adds this when a damaged sessions.json had ended this browser's session. */
+if (new URLSearchParams(location.search).has("sessions-damaged")) {
+  history.replaceState(null, "", location.pathname + location.hash); // so that a reload does not say it again
+  showMessage("You were signed out", [
+    "The file that remembers who is signed in was damaged, so you had to sign in again.",
+    "Your password and server settings were not changed."]);
+}
+
 window.addEventListener("hashchange", () => {
   const h = location.hash.replace("#", "");
   if (TAB_IDS.includes(h)) showTab(h);
 });
 
-document.addEventListener("click", async (ev) => {
-  const t = ev.target;
-  if (t.dataset.docker) {
-    try {
-      const res = await api("/api/docker", { method: "POST", body: JSON.stringify({ action: t.dataset.docker }) });
-      toast(res.ok ? `${t.dataset.docker} sent to game container` : `⚠ ${res.error}`, res.ok ? "ok" : "err");
-      setTimeout(loadDockerStatus, 1500);
-    } catch (e) { toast("Docker action failed: " + e.message, "err"); }
-  }
+const DOCKER_DONE = { start: ["Start", "started"], stop: ["Stop", "stopped"], restart: ["Restart", "restarted"] };
+document.addEventListener("click", (ev) => {
+  const t = ev.target, action = t.dataset.docker;
+  if (action === "restart") restartServer(t, ev);
+  else if (action) runDocker(action, t);
   if (t.id === "btn-results-go") showTab("results");
 });
+
+async function runDocker(action, button) {
+  try {
+    const res = await dockerAction(action);
+    toast(res.ok ? `${action} sent to game container` : `⚠ ${res.error}`, res.ok ? "ok" : "err");
+    askAgain();
+  } catch (e) {
+    if (e.unconfirmed) {
+      const [label, done] = DOCKER_DONE[action];
+      showMessage(`${label} not confirmed`, [notKnown(`the game server was ${done}`),
+        "Check the server status on the Dashboard before you try again."
+        + (action === "restart" ? " Another restart disconnects anyone connected." : "")], button);
+      askAgain();
+    } else toast("Docker action failed: " + e.message, "err");
+  }
+}
+
+setInterval(whoTick, 1000);
+// Before the page is hidden its list goes, and it comes back only if it is still new enough.
+document.addEventListener("visibilitychange", () => (document.hidden ? drawWho() : resumeWho()));
 
 $("#log-auto").onchange = (ev) => {
   clearInterval(liveTimer);

@@ -24,12 +24,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
 from .config_rules import ConfigProblems, check_all, problem
 from .config_store import CONFIG_FILES, ConfigStore
 from .preset_transfer import PORTABLE_SECTIONS, race_configs
+from .safe_files import write_files
 
 
 def slugify(name: str) -> str:
@@ -39,6 +41,7 @@ def slugify(name: str) -> str:
 class PresetStore:
     def __init__(self, data_dir: str | Path):
         self.dir = Path(data_dir) / "presets"
+        self._lock = threading.Lock()  # held while a preset is written: write_files() needs it
 
     def _path(self, name: str) -> Path:
         return self.dir / f"{slugify(name)}.json"
@@ -57,6 +60,8 @@ class PresetStore:
     @staticmethod
     def _load(p: Path) -> Any:
         preset = json.loads(ConfigStore._decode(p.read_bytes()))
+        # Replies are UTF-8 JSON: a lone surrogate, NaN or Infinity raises ValueError here.
+        json.dumps(preset, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if isinstance(preset, dict) and isinstance(preset.get("configs"), dict):
             preset["configs"] = race_configs(preset["configs"])
         return preset
@@ -83,19 +88,20 @@ class PresetStore:
         return out
 
     def get(self, name: str) -> dict[str, Any]:
-        """Raises FileNotFoundError, or ValueError for a file that is not a preset."""
+        """Raises FileNotFoundError, or ValueError for a damaged file."""
         p = self._find(name)
         if not p.is_file():
             raise FileNotFoundError(name)
         try:
             preset = self._load(p)
-        except ValueError:  # not JSON, or not text
+        except ValueError:  # not JSON, not text, or cannot be sent
             preset = None
         if not isinstance(preset, dict):
             raise ValueError("the preset file is damaged")
         return preset
 
     def save(self, preset: dict[str, Any]) -> dict[str, Any]:
+        """Raises ValueError for a preset that is not valid, WriteFailed when the disk refuses it."""
         name = str(preset.get("name") or "").strip()
         if not name:
             raise ValueError("preset needs a 'name'")
@@ -118,7 +124,6 @@ class PresetStore:
             raise ConfigProblems(problems)
         if not preset["configs"]:
             raise ValueError("there are no race settings to save")
-        self.dir.mkdir(parents=True, exist_ok=True)
         p = self._path(name)
         # Timestamps: keep the original creation time when overwriting.
         now = dt.datetime.now().isoformat(timespec="seconds")
@@ -132,7 +137,8 @@ class PresetStore:
         preset.setdefault("created_at", now)
         preset["updated_at"] = now
         payload = "\ufeff" + json.dumps(preset, indent=2, ensure_ascii=False)
-        p.write_bytes(payload.encode("utf-16-le"))
+        with self._lock:
+            write_files({name: (p, payload.encode("utf-16-le"))})
         return {"saved": str(p)}
 
     def delete(self, name: str) -> dict[str, Any]:

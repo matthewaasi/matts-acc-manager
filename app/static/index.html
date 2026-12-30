@@ -21,11 +21,11 @@
         <text x="64" y="80" font-family="Arial" font-size="34" font-weight="800" fill="#e6e9ec" text-anchor="middle">ACC</text>
         <rect x="44" y="90" width="40" height="4" rx="2" fill="#ce4732"/>
       </svg>
-      <div><strong>Matt's ACC Manager</strong><span id="version-tag">v0.3.0</span></div>
+      <div><strong>Matt's ACC Manager</strong><span id="version-tag">v0.3.3</span></div>
     </div>
     <nav id="nav"></nav>
     <div class="sidebar-footer">
-      <div id="sidebar-docker-status" class="sidebar-status muted">checking…</div>
+      <div id="status-block" class="status-block"><span class="status-row"><span class="dot idle"></span><span id="sidebar-docker-status">Checking…</span></span><span class="status-row"><span class="dot idle"></span><span id="sidebar-settings-status">Checking Settings…</span></span></div>
       <button data-docker="restart" class="restart-btn" title="Restart the ACC game container — applies any config changes you've saved">Restart Server</button>
     </div>
   </aside>
@@ -43,19 +43,19 @@
             <button data-docker="stop">Stop</button>
           </div>
         </div>
-        <div id="docker-status" class="muted">checking…</div>
+        <div id="docker-status" class="muted">Checking…</div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h2>Connected drivers</h2><span id="clients-note" class="muted" style="font-size:.75rem"></span></div>
-        <div id="clients-list" class="muted">waiting for log…</div>
+        <div class="panel-head"><h2 id="clients-title" tabindex="-1">Connected drivers</h2></div>
+        <div id="clients-list"><div class="muted">Checking who is online…</div></div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h2>Recent activity</h2><span id="health-chips" class="row"></span></div>
+        <div class="panel-head"><h2>Recent activity</h2><span class="row"><span class="muted" style="font-size:.75rem">can be minutes behind</span><span id="health-chips" class="row"></span></span></div>
         <div id="activity-list" class="muted">waiting for log…</div>
       </div>
       <div class="panel">
         <div class="panel-head"><h2>Server log</h2>
-          <label class="auto"><input type="checkbox" id="log-auto"> auto-refresh</label>
+          <span class="row"><span class="muted" style="font-size:.75rem">can be minutes behind</span><label class="auto"><input type="checkbox" id="log-auto"> auto-refresh</label></span>
         </div>
         <pre id="log-output" class="output small">loading…</pre>
       </div>
@@ -74,6 +74,8 @@
 </div>
 
 <div id="toast" class="toast hidden"></div>
+<script src="/static/presets.js"></script>
+<script src="/static/running.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
